@@ -24,11 +24,14 @@ def test_speech_mode_cycle_and_labels():
     assert normalize_speech_mode("ru_en") == "ru_en"
     assert normalize_speech_mode("nope") == "ru"
     assert next_speech_mode("ru") == "en"
-    assert next_speech_mode("en") == "en_ru"
+    assert next_speech_mode("en") == "multilingual"
+    assert next_speech_mode("multilingual") == "en_ru"
     assert next_speech_mode("en_ru") == "ru_en"
     assert next_speech_mode("ru_en") == "ru"
+    assert normalize_speech_mode("multilingual") == "multilingual"
     assert speech_mode_label("en_ru") == "EN → RU"
     assert speech_mode_label("ru_en") == "RU → EN"
+    assert speech_mode_label("multilingual") == "Другой язык"
     assert language_task_for("en_ru") == ("en", "transcribe")
     assert language_task_for("ru_en") == ("ru", "transcribe")
     assert needs_post_translate("en_ru")

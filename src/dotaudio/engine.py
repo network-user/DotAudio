@@ -73,7 +73,7 @@ LIVE_LANGUAGE_CONFIDENCE = 0.7
 # Тогда тот же GPU берём int8, а не валим всю автонастройку.
 CUDA_COMPUTE_TYPES = ("float16", "int8", "int8_float16", "float32")
 CPU_COMPUTE_TYPES = ("int8", "int8_float32", "float32")
-_MODEL_LOAD_ERRORS = (RuntimeError, OSError, ValueError)
+_MODEL_LOAD_ERRORS = (RuntimeError, OSError, ValueError, MemoryError)
 
 # Файлы модели, нужные faster-whisper: тот же набор, что качает его
 # download_model. Прогресс считается по фактическим байтам этих файлов.
@@ -91,6 +91,23 @@ REPO_ALIASES = {"turbo": "large-v3-turbo"}
 
 class DownloadCancelled(RuntimeError):
     """Загрузка модели остановлена по просьбе пользователя."""
+
+
+class ModelPreflightError(RuntimeError):
+    """The observed memory budget is too small for a safe model load."""
+
+    def __init__(
+        self,
+        detail: str,
+        *,
+        device: str,
+        required_mb: int | None = None,
+        available_mb: int | None = None,
+    ) -> None:
+        super().__init__(detail)
+        self.device = device
+        self.required_mb = required_mb
+        self.available_mb = available_mb
 
 
 class DownloadTracker:
@@ -133,10 +150,13 @@ class DownloadTracker:
             span = now - self._samples[0][0]
             if span > 0:
                 speed = (self._received - self._samples[0][1]) / span
-        percent = 100.0 * self._received / self._total if self._total else 0.0
+        determinate = self._total > 0
+        percent = 100.0 * self._received / self._total if determinate else None
         return {
             "phase": "download",
-            "percent": round(min(100.0, percent), 1),
+            "percent": round(min(100.0, percent), 1) if percent is not None else None,
+            "determinate": determinate,
+            "indeterminate": not determinate,
             "received_mb": round(self._received / 1048576, 1),
             "total_mb": round(self._total / 1048576, 1),
             "speed_mb_s": round(speed / 1048576, 1),
@@ -233,6 +253,10 @@ class RecognitionConfig:
 
     model: str = "base"
     device: str = "auto"
+    # None lets CTranslate2 choose its default CUDA device.  An explicit index
+    # is useful on laptops with an iGPU+dGPU pair or on workstations with more
+    # than one NVIDIA adapter.  It is intentionally ignored for CPU/remote.
+    device_index: int | None = None
     # Russian is the useful default for the article and avoids an unnecessary
     # language-identification pass at the beginning of a live subtitle.
     language: str = "ru"
@@ -275,6 +299,12 @@ class RecognitionConfig:
     # the sentence instead of starting a new one.  Live only; bounded by
     # LIVE_CONTEXT_CHARS from the end.
     live_context: str = ""
+    # Optional stationary-noise cleanup for numpy sources.  It is applied
+    # outside the decoder and therefore remains disabled unless the user opts
+    # in from Settings.
+    noise_reduction: bool = False
+    noise_reduction_strength: float = 0.75
+    noise_highpass_hz: float = 0.0
 
 
 class Engine:
@@ -288,14 +318,21 @@ class Engine:
     _MAX_REMOTE_RESPONSE_BYTES = 8 * 1024 * 1024
 
     def __init__(self) -> None:
-        self._models: OrderedDict[tuple[str, str], Any] = OrderedDict()
+        # (model, device, CUDA device index).  Keeping the index in the cache
+        # key prevents a model prepared on GPU 0 from being silently reused
+        # after the user selected GPU 1.
+        self._models: OrderedDict[tuple[str, str, int | None], Any] = OrderedDict()
         self._tokenizers: dict[tuple[str, str, str, str], Any] = {}
         self._detected_languages: dict[tuple[str, str], str] = {}
         # Последний compute_type, с которым модель реально поднялась.
         # Pascal/MX часто отказывают float16: следующий заход сразу берёт int8.
-        self._compute_ok: dict[tuple[str, str], str] = {}
+        self._compute_ok: dict[tuple[str, str, int | None], str] = {}
         # None = неизвестно, пробуем float16. False = Pascal/MX, сразу int8.
         self.cuda_float16: bool | None = None
+        # FP16 capability belongs to the selected CUDA ordinal, not to the
+        # Python process. A workstation may combine a modern RTX card with
+        # an older adapter that would stall during a float16 allocation.
+        self._cuda_float16_by_device: dict[int | None, bool | None] = {}
         self._live_window = True
         self._model_lock = Lock()
         self._load_lock = Lock()
@@ -381,27 +418,35 @@ class Engine:
         if self._cancelled(cancel):
             self._status(on_status, "cancelled")
             raise DownloadCancelled("model prepare cancelled")
-        self._status(on_status, "loading_model")
+        self._status(on_status, "checking_model_files")
         self._ensure_model_files(config.model, on_progress, cancel=cancel)
         if self._cancelled(cancel):
             self._status(on_status, "cancelled")
             raise DownloadCancelled("model prepare cancelled")
-        model, device = self._model_for(config.model, config.device, on_status)
+        model, device = self._model_for(
+            config.model,
+            config.device,
+            on_status,
+            device_index=config.device_index,
+            cancel=cancel,
+        )
         if config.live_stream:
-            self._status(
-                on_status,
-                "warming_gpu" if device == "cuda" else "warming_model",
+            warm_error = self._warm_live_decoder(
+                model, config, device, cancel=cancel
             )
-            warm_error = self._warm_live_decoder(model, config, device)
             if warm_error is not None:
                 if (
                     self._should_fallback_cpu(config.device, warm_error)
                     and device == "cuda"
                 ):
                     self._status(on_status, "gpu_unavailable_falling_back_cpu")
-                    self._drop_model(config.model, "cuda")
-                    model, device = self._model_for(config.model, "cpu", on_status)
-                    cpu_error = self._warm_live_decoder(model, config, device)
+                    self._drop_model(config.model, "cuda", config.device_index)
+                    model, device = self._model_for(
+                        config.model, "cpu", on_status, cancel=cancel
+                    )
+                    cpu_error = self._warm_live_decoder(
+                        model, config, device, cancel=cancel
+                    )
                     if cpu_error is not None:
                         raise cpu_error
                 else:
@@ -442,22 +487,34 @@ class Engine:
         )
         self._status(on_status, "loading_model")
         try:
-            model, device = self._model_for(live_config.model, live_config.device, on_status)
+            model, device = self._model_for(
+                live_config.model,
+                live_config.device,
+                on_status,
+                device_index=live_config.device_index,
+                cancel=cancel,
+            )
             if self._cancelled(cancel):
                 payload.update(
                     code="cancelled", device=device, detail="Проверка отменена."
                 )
                 return payload
-            warm = self._warm_live_decoder(model, live_config, device)
+            warm = self._warm_live_decoder(
+                model, live_config, device, cancel=cancel
+            )
             if (
                 warm is not None
                 and device == "cuda"
                 and self._should_fallback_cpu(live_config.device, warm)
             ):
                 self._status(on_status, "gpu_unavailable_falling_back_cpu")
-                self._drop_model(config.model, "cuda")
-                model, device = self._model_for(config.model, "cpu", on_status)
-                warm = self._warm_live_decoder(model, live_config, device)
+                self._drop_model(config.model, "cuda", config.device_index)
+                model, device = self._model_for(
+                    config.model, "cpu", on_status, cancel=cancel
+                )
+                warm = self._warm_live_decoder(
+                    model, live_config, device, cancel=cancel
+                )
             if warm is not None:
                 raise warm
         except Exception as exc:  # noqa: BLE001
@@ -475,16 +532,21 @@ class Engine:
         )
         return payload
 
-    def has_cached_model(self, model_name: str, requested_device: str) -> bool:
+    def has_cached_model(
+        self,
+        model_name: str,
+        requested_device: str,
+        device_index: int | None = None,
+    ) -> bool:
         """True, когда выбранная модель уже лежит в памяти процесса."""
 
-        return self._has_cached_model(model_name, requested_device)
+        return self._has_cached_model(model_name, requested_device, device_index)
 
     def last_device(self, model_name: str) -> str:
         """Устройство, на котором сейчас лежит эта модель, или пустая строка."""
 
         with self._model_lock:
-            for name, device in reversed(self._models):
+            for name, device, _device_index in reversed(self._models):
                 if name == model_name:
                     return device
         return ""
@@ -495,6 +557,13 @@ class Engine:
             raise ValueError("backend must be 'local' or 'remote'")
         if config.device not in {"auto", "cpu", "cuda"}:
             raise ValueError("device must be 'auto', 'cpu', or 'cuda'")
+        if config.device_index is not None:
+            try:
+                device_index = int(config.device_index)
+            except (TypeError, ValueError) as exc:
+                raise ValueError("device_index must be a non-negative integer") from exc
+            if device_index < 0:
+                raise ValueError("device_index must be a non-negative integer")
         if config.task not in {"transcribe", "translate"}:
             raise ValueError("task must be 'transcribe' or 'translate'")
         if config.profile not in {"fast", "balanced", "quality"}:
@@ -507,6 +576,11 @@ class Engine:
     @staticmethod
     def _cancelled(cancel: Event | None) -> bool:
         return cancel is not None and cancel.is_set()
+
+    @staticmethod
+    def _raise_if_cancelled(cancel: Event | None) -> None:
+        if Engine._cancelled(cancel):
+            raise DownloadCancelled("model operation cancelled")
 
     @staticmethod
     def _status(callback: StatusCallback | None, value: str) -> None:
@@ -537,17 +611,24 @@ class Engine:
     ) -> list[Segment]:
         """Run local inference, retrying once on CPU for CUDA runtime faults."""
 
-        if not self._has_cached_model(config.model, config.device):
+        if not self._has_cached_model(
+            config.model, config.device, config.device_index
+        ):
             self._status(on_status, "loading_model")
         try:
             return self._run_local(
                 source, config, config.device, cancel, on_segment, on_status
             )
+        except DownloadCancelled:
+            if self._cancelled(cancel):
+                self._status(on_status, "cancelled")
+                return []
+            raise
         except _MODEL_LOAD_ERRORS as exc:
             if not self._should_fallback_cpu(config.device, exc):
                 raise
             self._status(on_status, "gpu_unavailable_falling_back_cpu")
-            self._drop_model(config.model, "cuda")
+            self._drop_model(config.model, "cuda", config.device_index)
             return self._run_local(
                 source, config, "cpu", cancel, on_segment, on_status
             )
@@ -562,13 +643,29 @@ class Engine:
         on_status: StatusCallback | None,
     ) -> list[Segment]:
         model, actual_device = self._model_for(
-            config.model, requested_device, on_status
+            config.model,
+            requested_device,
+            on_status,
+            device_index=(config.device_index if requested_device != "cpu" else None),
+            cancel=cancel,
         )
         if requested_device == "cuda" and actual_device == "cpu":
             self._status(on_status, "gpu_unavailable_falling_back_cpu")
         if self._cancelled(cancel):
             self._status(on_status, "cancelled")
             return []
+
+        if config.noise_reduction and isinstance(source, np.ndarray):
+            from dotaudio.audio_preprocess import PreprocessConfig, preprocess_audio
+
+            source = preprocess_audio(
+                source,
+                PreprocessConfig(
+                    enabled=True,
+                    reduction_strength=config.noise_reduction_strength,
+                    highpass_hz=config.noise_highpass_hz,
+                ),
+            )
 
         if (config.live_preview or config.live_stream) and isinstance(source, np.ndarray):
             live = self._run_live_window(
@@ -971,7 +1068,14 @@ class Engine:
         model_name: str,
         requested_device: str,
         on_status: StatusCallback | None = None,
+        device_index: int | None = None,
+        cancel: Event | None = None,
     ) -> tuple[Any, str]:
+        self._raise_if_cancelled(cancel)
+        if device_index is not None:
+            device_index = int(device_index)
+            if device_index < 0:
+                raise ValueError("device_index must be a non-negative integer")
         if requested_device == "auto":
             # Reuse the device that successfully handled the previous call.
             # In particular, after a CUDA runtime failure _run_local loads the
@@ -980,12 +1084,19 @@ class Engine:
             # caption from reaching the UI.
             with self._model_lock:
                 cached_key = next(
-                    (key for key in reversed(self._models) if key[0] == model_name),
+                    (
+                        key
+                        for key in reversed(self._models)
+                        if key[0] == model_name
+                        and (device_index is None or key[2] == device_index)
+                    ),
                     None,
                 )
                 if cached_key is not None:
                     self._models.move_to_end(cached_key)
                     return self._models[cached_key], cached_key[1]
+            if device_index is None:
+                device_index = self._auto_cuda_index()
         # Явный cuda тоже откатывается на CPU: мастер часто пишет device=cuda
         # после установки рантайма, хотя карта не тянет float16/int8.
         candidates = (
@@ -996,7 +1107,16 @@ class Engine:
         last_error: BaseException | None = None
         for device in candidates:
             try:
-                return self._get_or_load_model(model_name, device, on_status), device
+                return (
+                    self._get_or_load_model(
+                        model_name,
+                        device,
+                        on_status,
+                        device_index=(device_index if device == "cuda" else None),
+                        cancel=cancel,
+                    ),
+                    device,
+                )
             except _MODEL_LOAD_ERRORS as exc:
                 last_error = exc
                 if device == "cuda" and self._should_fallback_cpu(
@@ -1007,14 +1127,49 @@ class Engine:
         assert last_error is not None
         raise last_error
 
-    def _has_cached_model(self, model_name: str, requested_device: str) -> bool:
+    @staticmethod
+    def _auto_cuda_index() -> int | None:
+        """Choose the measured best CUDA ordinal for an unpinned Auto path."""
+
+        try:
+            from dotaudio.hardware import probe
+
+            profile = probe(include_optional=False)
+            if int(profile.cuda_runtime_devices or 0) <= 0:
+                return None
+            selected = profile.cuda_gpu
+            return None if selected is None else int(selected.index)
+        except Exception:
+            # Missing telemetry must not make the default backend unusable;
+            # faster-whisper will then use its own CUDA default.
+            return None
+
+    def _has_cached_model(
+        self,
+        model_name: str,
+        requested_device: str,
+        device_index: int | None = None,
+    ) -> bool:
         with self._model_lock:
             if requested_device == "auto":
-                return any(name == model_name for name, _device in self._models)
-            return (model_name, requested_device) in self._models
+                return any(
+                    name == model_name
+                    and (device_index is None or cached_index == device_index)
+                    for name, _device, cached_index in self._models
+                )
+            key = (
+                model_name,
+                requested_device,
+                device_index if requested_device == "cuda" else None,
+            )
+            return key in self._models
 
     def _warm_live_decoder(
-        self, model: Any, config: RecognitionConfig, device: str
+        self,
+        model: Any,
+        config: RecognitionConfig,
+        device: str,
+        cancel: Event | None = None,
     ) -> BaseException | None:
         """Прогреть тот же путь, которым идёт Live, а не полный Whisper.transcribe.
 
@@ -1023,6 +1178,8 @@ class Engine:
         Тишина ~0,5 с достаточна, чтобы собрать mel и один generate.
         """
 
+        if self._cancelled(cancel):
+            return DownloadCancelled("model warmup cancelled")
         silence = np.zeros(8000, dtype=np.float32)
         try:
             # Без внешнего inference_lock: ``_run_live_window`` берёт его сам.
@@ -1045,6 +1202,8 @@ class Engine:
                     condition_on_previous_text=False,
                 )
                 list(segments)
+            if self._cancelled(cancel):
+                return DownloadCancelled("model warmup cancelled")
         except Exception as exc:
             return exc
         return None
@@ -1113,8 +1272,17 @@ class Engine:
         model_name: str,
         device: str,
         on_status: StatusCallback | None = None,
+        device_index: int | None = None,
+        cancel: Event | None = None,
     ) -> Any:
-        key = (model_name, device)
+        self._raise_if_cancelled(cancel)
+        if device == "cuda" and device_index is not None:
+            device_index = int(device_index)
+            if device_index < 0:
+                raise ValueError("device_index must be a non-negative integer")
+        else:
+            device_index = None
+        key = (model_name, device, device_index)
         with self._model_lock:
             cached = self._models.get(key)
             if cached is not None:
@@ -1130,6 +1298,7 @@ class Engine:
             register_cuda_dll_directories()
             get_arbiter().acquire("asr")
         with self._load_lock:
+            self._raise_if_cancelled(cancel)
             with self._model_lock:
                 cached = self._models.get(key)
                 if cached is not None:
@@ -1140,21 +1309,79 @@ class Engine:
             last_error: BaseException | None = None
             loaded = None
             used_type = ""
-            for compute_type in self._compute_types_for(model_name, device):
-                if device == "cuda":
-                    self._status(on_status, f"loading_cuda_{compute_type}")
+            if device == "cuda":
+                # Avoid trying FP16 on Pascal/MX cards.  On those adapters
+                # CTranslate2 may spend a long time inside native allocation
+                # instead of raising a useful error, which used to look like a
+                # frozen 55% progress bar.
+                float16_support = self._cuda_float16_by_device.get(device_index)
+                if device_index is None and self.cuda_float16 is not None:
+                    float16_support = self.cuda_float16
+                if float16_support is None:
+                    try:
+                        from dotaudio.hardware import gpu_allows_efficient_float16, probe
+
+                        float16_support = gpu_allows_efficient_float16(
+                            probe(include_optional=False).as_dict(),
+                            device_index=device_index,
+                        )
+                    except Exception:
+                        float16_support = None
+                    self._cuda_float16_by_device[device_index] = float16_support
+                    # Keep the historical public attribute useful for callers
+                    # that do not pin a GPU; indexed paths use the map above.
+                    if device_index is None:
+                        self.cuda_float16 = float16_support
+            self._status(on_status, "allocating_model")
+            for compute_type in self._compute_types_for(
+                model_name, device, device_index
+            ):
+                self._raise_if_cancelled(cancel)
                 try:
-                    loaded = WhisperModel(
-                        model_name,
-                        device=device,
-                        compute_type=compute_type,
-                        cpu_threads=live_cpu_threads(),
+                    self._preflight_model(
+                        model_name, device, compute_type, device_index=device_index
                     )
+                except ModelPreflightError as exc:
+                    last_error = exc
+                    # A lower-memory CUDA compute type may still fit.  Keep
+                    # trying it before falling back to the CPU path.
+                    if device == "cuda":
+                        continue
+                    raise
+                try:
+                    model_kwargs = {
+                        "device": device,
+                        "compute_type": compute_type,
+                        "cpu_threads": live_cpu_threads(),
+                    }
+                    # Keep compatibility with test doubles and older
+                    # faster-whisper builds when no explicit GPU was selected.
+                    if device == "cuda" and device_index is not None:
+                        model_kwargs["device_index"] = device_index
+                    try:
+                        loaded = WhisperModel(model_name, **model_kwargs)
+                    except TypeError as exc:
+                        # Some older faster-whisper releases and lightweight
+                        # test doubles do not expose ``device_index`` yet.
+                        # Do not turn that compatibility gap into a false GPU
+                        # failure; the native package still receives the
+                        # ordinal whenever its constructor supports it.
+                        detail = str(exc).casefold()
+                        if "device_index" not in detail or "keyword" not in detail:
+                            raise
+                        model_kwargs.pop("device_index", None)
+                        loaded = WhisperModel(model_name, **model_kwargs)
                     used_type = compute_type
                     last_error = None
                     break
                 except _MODEL_LOAD_ERRORS as exc:
                     last_error = exc
+                    if device == "cuda" and compute_type == "float16":
+                        # A native FP16 rejection is stable for this adapter;
+                        # remember it so a later model switch starts at int8.
+                        self._cuda_float16_by_device[device_index] = False
+                        if device_index is None:
+                            self.cuda_float16 = False
                     if not self._is_compute_type_error(exc):
                         raise
             if loaded is None:
@@ -1170,22 +1397,120 @@ class Engine:
                     self._compute_ok[key] = used_type
                 return loaded
 
-    def _drop_model(self, model_name: str, device: str) -> None:
+    @staticmethod
+    def _preflight_model(
+        model_name: str,
+        device: str,
+        compute_type: str,
+        *,
+        device_index: int | None = None,
+    ) -> None:
+        """Reject only a measured, clearly insufficient memory budget.
+
+        Hardware probing is intentionally best effort.  A missing telemetry
+        source must never make a custom model unusable; only the explicit
+        ``insufficient`` result blocks a native allocation.
+        """
+
+        from dotaudio.adapt import assess_whisper_model_fit
+        from dotaudio.hardware import probe
+
+        if device not in {"cpu", "cuda"}:
+            return
+        try:
+            hardware = probe(include_optional=False).as_dict()
+            fit = assess_whisper_model_fit(
+                model_name,
+                hardware,
+                device=device,
+                compute_type=compute_type,
+                device_index=device_index,
+            )
+        except Exception:
+            return
+        if fit.get("state") != "insufficient":
+            return
+
+        # ``available_memory_gb`` is a live snapshot and can be temporarily
+        # low because of the test runner, browser, or another process.  The
+        # model budget already contains runtime headroom, so do not reject a
+        # load when the installed RAM can hold that budget and the explicit
+        # device memory is not the failing resource.  CUDA VRAM remains a hard
+        # gate when its free value is known: that is the allocation that most
+        # often turns the old 55% spinner into an OOM.
+        try:
+            total_ram_mb = float(hardware.get("ram_gb")) * 1024
+        except (TypeError, ValueError):
+            total_ram_mb = None
+        try:
+            required_ram_mb = float(fit.get("ram_mb"))
+        except (TypeError, ValueError):
+            required_ram_mb = None
+        if total_ram_mb is not None and required_ram_mb is not None:
+            if total_ram_mb >= required_ram_mb + 512:
+                if device == "cpu":
+                    return
+                try:
+                    available_vram_mb = fit.get("available_vram_mb")
+                    required_vram_mb = float(fit.get("vram_mb"))
+                    if available_vram_mb is None or float(available_vram_mb) >= required_vram_mb:
+                        return
+                except (TypeError, ValueError):
+                    return
+
+        available = fit.get("available_mb")
+        required = fit.get("ram_mb" if device == "cpu" else "vram_mb")
+        resource = "ОЗУ" if device == "cpu" else "видеопамяти"
+        detail = str(
+            fit.get("reason")
+            or f"Недостаточно {resource} для модели {model_name}."
+        )
+        raise ModelPreflightError(
+            detail,
+            device=device,
+            required_mb=int(required) if required is not None else None,
+            available_mb=int(available) if available is not None else None,
+        )
+
+    def _drop_model(
+        self,
+        model_name: str,
+        device: str,
+        device_index: int | None = None,
+    ) -> None:
         with self._model_lock:
-            self._models.pop((model_name, device), None)
+            if device_index is None:
+                keys = [
+                    key
+                    for key in self._models
+                    if key[:2] == (model_name, device)
+                ]
+            else:
+                keys = [(model_name, device, device_index)]
+            for key in keys:
+                self._models.pop(key, None)
             for key in [k for k in self._tokenizers if k[:2] == (model_name, device)]:
                 self._tokenizers.pop(key, None)
             self._detected_languages.pop((model_name, device), None)
 
-    def _compute_types_for(self, model_name: str, device: str) -> tuple[str, ...]:
+    def _compute_types_for(
+        self,
+        model_name: str,
+        device: str,
+        device_index: int | None = None,
+    ) -> tuple[str, ...]:
         if device == "cuda":
-            if self.cuda_float16 is False:
+            float16_support = self._cuda_float16_by_device.get(device_index)
+            if device_index is None and float16_support is None:
+                float16_support = self.cuda_float16
+            if float16_support is False:
                 base = tuple(kind for kind in CUDA_COMPUTE_TYPES if kind != "float16")
             else:
                 base = CUDA_COMPUTE_TYPES
         else:
             base = CPU_COMPUTE_TYPES
-        last = self._compute_ok.get((model_name, device))
+        key = (model_name, device, device_index if device == "cuda" else None)
+        last = self._compute_ok.get(key)
         if last and last in base:
             return (last,) + tuple(kind for kind in base if kind != last)
         return base
@@ -1199,6 +1524,8 @@ class Engine:
 
     @staticmethod
     def _is_cuda_error(error: BaseException) -> bool:
+        if isinstance(error, ModelPreflightError):
+            return error.device == "cuda"
         text = f"{type(error).__name__}: {error}".lower()
         if Engine._is_compute_type_error(error):
             return True
@@ -1376,4 +1703,10 @@ class Engine:
         }
 
 
-__all__ = ["DownloadCancelled", "Engine", "RecognitionConfig", "Segment"]
+__all__ = [
+    "DownloadCancelled",
+    "Engine",
+    "ModelPreflightError",
+    "RecognitionConfig",
+    "Segment",
+]

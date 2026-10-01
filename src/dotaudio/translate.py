@@ -1,9 +1,10 @@
-"""Speech modes and local EN→RU text translation (CTranslate2 + OPUS-MT).
+"""Speech modes and local OPUS-MT translation (CTranslate2).
 
-Whisper cannot emit Russian from English speech. Mode ``en_ru`` recognises
-English with Whisper, then this module translates the text on device with a
-Marian OPUS-MT model converted to CTranslate2. No network at translate time;
-the model zip is downloaded once into the app data directory.
+Whisper transcribes the selected language. Modes ``en_ru`` and ``ru_en`` then
+translate on device with Marian OPUS-MT converted to CTranslate2. A custom
+CTranslate2 pair is used only when its descriptor is registered. No network
+at translate time; each built-in zip is downloaded once into the app data
+directory.
 """
 
 from __future__ import annotations
@@ -18,22 +19,33 @@ from urllib.parse import urlparse
 
 import httpx
 
+from dotaudio.model_registry import (
+    ModelDescriptor,
+    ModelRegistry,
+    ModelValidationError,
+    TranslationPair,
+    normalize_language_code,
+)
+
 # speech_mode → (language, task) for RecognitionConfig.
 # en_ru keeps ASR on English; the controller then runs local MT.
 SPEECH_MODES: dict[str, tuple[str, str]] = {
     "ru": ("ru", "transcribe"),
     "en": ("en", "transcribe"),
     "en_ru": ("en", "transcribe"),
+    "multilingual": ("auto", "transcribe"),
     "ru_en": ("ru", "transcribe"),
 }
 
-SPEECH_MODE_ORDER = ("ru", "en", "en_ru", "ru_en")
+# Цикл: русский, английский, автоязык Whisper, затем оба локальных перевода.
+SPEECH_MODE_ORDER = ("ru", "en", "multilingual", "en_ru", "ru_en")
 
 SPEECH_MODE_LABELS = {
     "ru": "Русский",
     "en": "English",
     "en_ru": "EN → RU",
     "ru_en": "RU → EN",
+    "multilingual": "Другой язык",
 }
 
 SPEECH_MODE_HINTS = {
@@ -41,6 +53,7 @@ SPEECH_MODE_HINTS = {
     "en": "Распознавание английской речи как есть",
     "en_ru": "Английская речь → русский текст (локальный перевод)",
     "ru_en": "Русская речь → английский текст (локальный перевод)",
+    "multilingual": "Whisper определяет выбранный язык; для перевода в русский добавьте свою MT-модель",
 }
 
 POST_TRANSLATE = {
@@ -68,6 +81,31 @@ MT_PAIRS: dict[str, dict[str, object]] = {
     },
 }
 
+BUILTIN_TRANSLATION_PAIR = TranslationPair(
+    source="en",
+    target="ru",
+    model_id="builtin-en-ru",
+    label="EN → RU (OPUS-MT)",
+    builtin=True,
+)
+
+
+def translation_pairs(registry: ModelRegistry | None = None) -> tuple[TranslationPair, ...]:
+    """Return the bounded built-in and user-registered translation pairs.
+
+    The built-in EN→RU path is always present. User models extend the list;
+    they do not replace or mutate the existing speech modes. RU→EN stays a
+    speech mode with its own OPUS-MT package (see ``MT_PAIRS``).
+    """
+
+    pairs = [BUILTIN_TRANSLATION_PAIR]
+    if registry is not None:
+        pairs.extend(registry.translation_pairs())
+    return tuple(pairs)
+
+
+supported_translation_pairs = translation_pairs
+
 
 def normalize_speech_mode(value: object) -> str:
     mode = str(value or "ru").strip().lower().replace("-", "_")
@@ -84,6 +122,8 @@ def speech_mode_hint(value: object) -> str:
 
 def next_speech_mode(current: object) -> str:
     mode = normalize_speech_mode(current)
+    if mode not in SPEECH_MODE_ORDER:
+        return SPEECH_MODE_ORDER[0]
     index = SPEECH_MODE_ORDER.index(mode)
     return SPEECH_MODE_ORDER[(index + 1) % len(SPEECH_MODE_ORDER)]
 
@@ -105,7 +145,7 @@ def speech_mode_from_language_task(language: object, task: object) -> str:
         return "en"
     if lang == "ru":
         return "ru"
-    return "ru"
+    return "multilingual"
 
 
 def needs_post_translate(mode: object) -> bool:
@@ -365,7 +405,14 @@ def _mt_chunks(text: str, limit: int = 480) -> list[str]:
 
 
 class Translator:
-    """Cached local EN↔RU translator. Injectable ``translate_fn`` for tests."""
+    """Cached local EN↔RU translator plus an explicit custom model.
+
+    Built-in OPUS-MT pairs ``en-ru`` and ``ru-en`` are cached per direction.
+    A custom pair is used only when its :class:`ModelDescriptor` is selected
+    or registered for a pair that is not one of those packages. The descriptor
+    is validated as a CTranslate2 directory before any native engine is loaded.
+    Injectable ``translate_fn`` covers tests.
+    """
 
     def __init__(
         self,
@@ -374,13 +421,30 @@ class Translator:
         translate_fn: Callable[[str, str, str], str] | None = None,
         # Legacy test hook from the MyMemory prototype.
         fetch: Callable[[str], dict] | None = None,
+        registry: ModelRegistry | None = None,
+        model_registry: ModelRegistry | None = None,
+        model_id: str | None = None,
+        model: ModelDescriptor | None = None,
     ) -> None:
         self._data_dir = Path(data_dir) if data_dir is not None else None
         self._translate_fn = translate_fn
         self._fetch = fetch
-        self._cache: dict[tuple[str, str, str], str] = {}
+        if registry is not None and model_registry is not None and registry is not model_registry:
+            raise ValueError("Укажите только один реестр переводческих моделей")
+        self._registry = registry or model_registry
+        self._model_id = str(model_id or "").strip() or None
+        if model is not None and not isinstance(model, ModelDescriptor):
+            raise TypeError("model должен быть ModelDescriptor")
+        if model is not None and self._model_id is not None and model.id != self._model_id:
+            raise ValueError("model и model_id указывают на разные модели")
+        self._model = model
+        self._cache: dict[tuple[str, str, str, str], str] = {}
         self._lock = threading.Lock()
         self._engines: dict[str, tuple] = {}
+        self._ct2 = None
+        self._source_spm = None
+        self._target_spm = None
+        self._loaded_model_key: tuple[str, str] | None = None
         self.last_error = ""
 
     @property
@@ -391,14 +455,105 @@ class Translator:
         self._data_dir = Path(data_dir) if data_dir is not None else None
         self.release()
 
+    @property
+    def registry(self) -> ModelRegistry | None:
+        return self._registry
+
+    @property
+    def model_id(self) -> str | None:
+        return self._model_id or (self._model.id if self._model is not None else None)
+
+    def set_model(self, model: ModelDescriptor | None) -> None:
+        if model is not None and not isinstance(model, ModelDescriptor):
+            raise TypeError("model должен быть ModelDescriptor")
+        self._model = model
+        self._model_id = model.id if model is not None else None
+        self.release()
+
+    def pairs(self) -> tuple[TranslationPair, ...]:
+        return translation_pairs(self._registry)
+
+    def _configured_model(self) -> ModelDescriptor | None:
+        if self._model is not None:
+            return self._model
+        if self._model_id is not None:
+            if self._registry is None:
+                raise ModelValidationError(
+                    "Для переводчика не задан реестр пользовательских моделей",
+                    code="registry_not_configured",
+                )
+            return self._registry.require(self._model_id)
+        return None
+
+    def _resolve_model(self, source: str, target: str) -> ModelDescriptor | None:
+        configured = self._configured_model()
+        if configured is not None:
+            pair = (configured.source_language, configured.target_language)
+            if pair != (source, target):
+                raise ModelValidationError(
+                    f"Модель {configured.id} не переводит {source} → {target}",
+                    code="model_pair_mismatch",
+                    problems=(f"Модель заявлена для {pair[0]} → {pair[1]}",),
+                )
+            return configured
+        if (source, target) == ("en", "ru"):
+            return None
+        if self._registry is not None:
+            custom = self._registry.resolve_pair(source, target)
+            if custom is not None:
+                return custom
+        raise ModelValidationError(
+            f"Для пары {source} → {target} нет зарегистрированной локальной модели",
+            code="translation_pair_not_found",
+            problems=(
+                "Добавьте проверенный CTranslate2-каталог в ModelRegistry и укажите его языки",
+            ),
+        )
+
     def ready(self, pair: str | None = None) -> bool:
         if self._translate_fn is not None or self._fetch is not None:
             return True
-        return model_ready(self._data_dir, pair)
+        if pair is not None:
+            return model_ready(self._data_dir, pair)
+        try:
+            configured = self._configured_model()
+        except ModelValidationError:
+            return False
+        if configured is not None:
+            return bool(configured.validate())
+        return model_ready(self._data_dir)
 
     def status(self, pair: str | None = None) -> dict:
         if self._translate_fn is not None or self._fetch is not None:
-            return {"ready": True, "phase": "ready", "message": "Тестовый переводчик", "pair": pair or MT_PAIR}
+            return {
+                "ready": True,
+                "phase": "ready",
+                "message": "Тестовый переводчик",
+                "pair": pair or MT_PAIR,
+            }
+        if pair is None:
+            try:
+                configured = self._configured_model()
+            except ModelValidationError as exc:
+                return {
+                    "ready": False,
+                    "phase": "invalid",
+                    "code": exc.code,
+                    "message": str(exc),
+                }
+            if configured is not None:
+                report = configured.validate()
+                return {
+                    **report.as_dict(),
+                    "phase": "ready" if report.valid else "invalid",
+                    "model": configured.id,
+                    "pair": configured.pair.code,
+                    "message": (
+                        "Пользовательская модель перевода готова"
+                        if report.valid
+                        else "Пользовательская модель не прошла проверку CTranslate2"
+                    ),
+                }
         return model_status(self._data_dir, pair)
 
     def clear(self) -> None:
@@ -410,8 +565,24 @@ class Translator:
         with self._lock:
             self._cache.clear()
             self._engines.clear()
+            self._ct2 = None
+            self._source_spm = None
+            self._target_spm = None
+            self._loaded_model_key = None
 
-    def ensure(self, on_progress=None, cancel: threading.Event | None = None, pair: str | None = None) -> None:
+    def ensure(
+        self,
+        on_progress=None,
+        cancel: threading.Event | None = None,
+        pair: str | None = None,
+    ) -> None:
+        if pair is None:
+            configured = self._configured_model()
+            if configured is not None:
+                if cancel is not None and cancel.is_set():
+                    raise RuntimeError("подготовка пользовательской модели отменена")
+                configured.validate().raise_for_error()
+                return
         key = _pair_name(pair)
         if self.ready(key):
             return
@@ -424,25 +595,44 @@ class Translator:
         cleaned = " ".join(str(text or "").split())
         if not cleaned:
             return ""
-        src = str(source or "").strip().lower()
-        dst = str(target or "").strip().lower()
+        try:
+            src = normalize_language_code(source)
+            dst = normalize_language_code(target)
+        except ModelValidationError as exc:
+            self.last_error = str(exc)
+            return cleaned
         if not src or not dst or src == dst:
             return cleaned
-        pair = f"{src}-{dst}"
-        if pair not in MT_PAIRS:
-            self.last_error = "поддерживается перевод EN→RU и RU→EN"
-            return cleaned
+        pair_name = f"{src}-{dst}"
+        descriptor: ModelDescriptor | None = None
+        explicit = self._model is not None or self._model_id is not None
+        if explicit or pair_name not in MT_PAIRS:
+            if (
+                not explicit
+                and self._registry is None
+                and self._model is None
+                and self._model_id is None
+            ):
+                # Substring EN→RU is asserted by tests; RU→EN is the other built-in.
+                self.last_error = "поддерживается перевод EN→RU и RU→EN"
+                return cleaned
+            try:
+                descriptor = self._resolve_model(src, dst)
+            except ModelValidationError as exc:
+                self.last_error = str(exc)
+                return cleaned
         chunks = _mt_chunks(cleaned)
         if len(chunks) > 1:
             return " ".join(self.translate(part, src, dst) for part in chunks)
-        key = (cleaned.casefold(), src, dst)
+        cache_id = descriptor.id if descriptor is not None else f"builtin-{pair_name}"
+        key = (cleaned.casefold(), src, dst, cache_id)
         with self._lock:
             hit = self._cache.get(key)
         if hit is not None:
             self.last_error = ""
             return hit
         try:
-            rendered = self._request(cleaned, src, dst)
+            rendered = self._request(cleaned, src, dst, descriptor)
         except Exception as exc:  # noqa: BLE001 - surface load/decode faults
             self.last_error = str(exc) or exc.__class__.__name__
             return cleaned
@@ -454,7 +644,13 @@ class Translator:
             self._cache[key] = rendered
         return rendered
 
-    def _request(self, text: str, source: str, target: str) -> str:
+    def _request(
+        self,
+        text: str,
+        source: str,
+        target: str,
+        descriptor: ModelDescriptor | None = None,
+    ) -> str:
         if self._translate_fn is not None:
             return str(self._translate_fn(text, source, target) or "").strip()
         if self._fetch is not None:
@@ -463,9 +659,11 @@ class Translator:
             if not isinstance(data, dict):
                 raise RuntimeError("переводчик вернул неожиданный ответ")
             return str(data.get("translatedText") or "").strip()
-        return self._translate_local(text, f"{source}-{target}")
+        if descriptor is not None:
+            return self._translate_custom(text, descriptor)
+        return self._translate_builtin(text, f"{source}-{target}")
 
-    def _load_engine(self, pair: str) -> tuple:
+    def _load_builtin(self, pair: str) -> tuple:
         cached = self._engines.get(pair)
         if cached is not None:
             return cached
@@ -491,13 +689,63 @@ class Translator:
         self._engines[pair] = loaded
         return loaded
 
-    def _translate_local(self, text: str, pair: str) -> str:
+    def _translate_builtin(self, text: str, pair: str) -> str:
         with self._lock:
-            source, target, engine = self._load_engine(pair)
-        tokens = source.encode(text, out_type=str)
-        results = engine.translate_batch([tokens], beam_size=1, max_decoding_length=512)
-        hypothesis = results[0].hypotheses[0] if results and results[0].hypotheses else []
-        return str(target.decode(hypothesis) or "").strip()
+            source, target, engine = self._load_builtin(pair)
+            return _decode(source, target, engine, text)
+
+    def _load_custom(self, descriptor: ModelDescriptor) -> None:
+        model_key = (str(descriptor.path), descriptor.id)
+        if self._ct2 is not None and self._loaded_model_key == model_key:
+            return
+        descriptor.validate().raise_for_error()
+        model_path = descriptor.path
+        source_path = descriptor.tokenizer_path("source")
+        target_path = descriptor.tokenizer_path("target")
+        if self._ct2 is not None:
+            # Called while ``_translate_custom`` owns the lock. Clear inline
+            # instead of taking the same lock again when the pair changes.
+            self._cache.clear()
+            self._ct2 = None
+            self._source_spm = None
+            self._target_spm = None
+            self._loaded_model_key = None
+        import ctranslate2
+        import sentencepiece as spm
+
+        source = spm.SentencePieceProcessor()
+        target = spm.SentencePieceProcessor()
+        if not source.Load(str(source_path)):
+            raise RuntimeError("не удалось открыть source.spm")
+        if not target.Load(str(target_path)):
+            raise RuntimeError("не удалось открыть target.spm")
+        self._source_spm = source
+        self._target_spm = target
+        self._ct2 = ctranslate2.Translator(
+            str(model_path),
+            device="cpu",
+            compute_type="int8",
+            inter_threads=1,
+            intra_threads=0,
+        )
+        self._loaded_model_key = model_key
+
+    def _translate_custom(self, text: str, descriptor: ModelDescriptor) -> str:
+        with self._lock:
+            self._load_custom(descriptor)
+            source = self._source_spm
+            target = self._target_spm
+            engine = self._ct2
+            if source is None or target is None or engine is None:
+                raise RuntimeError("локальная модель перевода ещё не установлена")
+            return _decode(source, target, engine, text)
+
+
+def _decode(source, target, engine, text: str) -> str:
+    tokens = source.encode(text, out_type=str)
+    results = engine.translate_batch([tokens], beam_size=1, max_decoding_length=512)
+    hypothesis = results[0].hypotheses[0] if results and results[0].hypotheses else []
+    return str(target.decode(hypothesis) or "").strip()
 
 
 _default = Translator()
@@ -530,3 +778,56 @@ def apply_post_translate(
     if "words" in updated:
         updated = {**updated, "words": []}
     return updated
+
+
+def apply_translation(
+    segment: dict,
+    source: str,
+    target: str,
+    *,
+    translator: Translator | None = None,
+) -> dict:
+    """Translate one segment with an explicitly selected local model pair.
+
+    Unlike :func:`apply_post_translate`, this helper is for user-registered
+    pairs and therefore does not infer a pair from a speech-mode name.
+    Original text and word timings are kept only when they remain meaningful;
+    translated words are not fabricated from source timings.
+    """
+
+    original = str(segment.get("text") or "").strip()
+    if not original:
+        return segment
+    rendered = translate_text(original, source, target, translator=translator)
+    if rendered == original:
+        return segment
+    updated = {**segment, "text": rendered, "source_text": original}
+    if "words" in updated:
+        updated["words"] = []
+    return updated
+
+
+__all__ = [
+    "BUILTIN_TRANSLATION_PAIR",
+    "POST_TRANSLATE",
+    "SPEECH_MODE_HINTS",
+    "SPEECH_MODE_LABELS",
+    "SPEECH_MODE_ORDER",
+    "SPEECH_MODES",
+    "Translator",
+    "apply_post_translate",
+    "apply_translation",
+    "language_task_for",
+    "model_ready",
+    "model_status",
+    "next_speech_mode",
+    "needs_post_translate",
+    "normalize_speech_mode",
+    "post_pair",
+    "speech_mode_from_language_task",
+    "speech_mode_hint",
+    "speech_mode_label",
+    "supported_translation_pairs",
+    "translate_text",
+    "translation_pairs",
+]

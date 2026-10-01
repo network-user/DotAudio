@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import inspect
+import math
 import os
 import re
 import sys
@@ -14,8 +15,9 @@ from datetime import datetime
 from pathlib import Path
 
 from PySide6.QtCore import Property, QObject, QTimer, QUrl, Signal, Slot
-from PySide6.QtWidgets import QApplication, QFileDialog
+from PySide6.QtWidgets import QApplication, QFileDialog, QInputDialog
 
+from dotaudio.audio_preprocess import PreprocessConfig, preprocess_audio
 from dotaudio.capture import (
     AudioCapture,
     StreamCapture,
@@ -46,7 +48,7 @@ from dotaudio.diag import (
     check_whisper_disk,
     empty_transcript_reason,
     explain_transcribe_error,
-    format_doctor_report,
+    export_diagnostic_report,
     humanize_status,
     probe_media_duration,
     running_transcribe_check,
@@ -65,6 +67,7 @@ from dotaudio.longform import (
     is_long_form,
     want_word_timestamps,
 )
+from dotaudio.model_registry import ModelRegistry, ModelValidationError
 from dotaudio.monitor_clips import PcmRing, WavStream, extract_match_clip
 from dotaudio.pipeline import (
     LIVE_SPEECH_THRESHOLD,
@@ -112,6 +115,7 @@ from dotaudio.transcripts import (
 from dotaudio.translate import (
     Translator,
     apply_post_translate,
+    apply_translation,
     language_task_for,
     needs_post_translate,
     next_speech_mode,
@@ -150,13 +154,28 @@ MODEL_CATALOG = {
     "turbo":    {"params": "809 млн", "download_mb": 1620, "ram_gb": 6,  "load": 4},
 }
 
+for _model_name, _vram_gb in {
+    "tiny": 1.0,
+    "base": 1.5,
+    "small": 2.5,
+    "medium": 5.0,
+    "large-v3": 10.0,
+    "turbo": 7.5,
+}.items():
+    MODEL_CATALOG[_model_name]["vram_gb"] = _vram_gb
+
 DEFAULTS = {
-    "model": "small", "device": "auto", "language": "ru", "task": "transcribe",
+    "model": "small", "device": "auto", "device_index": None,
+    "language": "ru", "task": "transcribe",
     # Режимы речи для Live / диктовки / транскрибации. language+task
     # остаются полями RecognitionConfig и синхронизируются с speech_mode.
     # en_ru / ru_en - Whisper на языке речи + локальный OPUS-MT (translate.py).
-    "speech_mode": "ru",
+    # multilingual - Whisper определяет язык. Своя MT-модель: translation_model_id.
+    "speech_mode": "ru", "translation_model_id": "",
     "backend": "local", "server_url": "http://127.0.0.1:8765", "source": "microphone",
+    # Ограниченная подсказка Whisper: это контекст/термины, а не инструкция
+    # переписать результат. Вводится явно и никогда не отправляется remote.
+    "model_prompt": "",
     # Windows: system loopback. Linux/macOS: microphone until a monitor/BlackHole exists.
     "live_source": default_live_source(),
     "input_device": "", "auto_paste": True, "keywords": "Whisper, искусственный интеллект",
@@ -173,6 +192,13 @@ DEFAULTS = {
     # коротком окне, а на CPU/GPU добавляет задержку. Диктовка и медиа
     # этот флаг не читают (у них свой profile.beam).
     "live_greedy_finals": True,
+    "live_preview_window_seconds": 1.8,
+    "live_preview_interval_seconds": 0.22,
+    # Opt-in because aggressive filtering can harm a clean microphone or
+    # music. The same settings are used for file and Live recognition.
+    "noise_reduction": False,
+    "noise_reduction_strength": 0.75,
+    "noise_highpass_hz": 0.0,
     # Модель черновиков Live. "auto" - лёгкая модель на черновик, когда
     # финал считает тяжёлая: замер на этой машине показал, что medium сам
     # отстаёт от речи на 125-328 мс, а с черновиком small отставание
@@ -382,7 +408,10 @@ QUIT_HOTKEY_OPTIONS = {
 }
 
 STATUS_LABELS = {
+    "preparing_vad": "Подготавливаем фильтр речи…",
+    "checking_model_files": "Проверяем файлы модели в кэше…",
     "loading_model": "Загружаем выбранную модель…",
+    "allocating_model": "Загружаем модель в память видеокарты… Процент недоступен",
     "reading_audio": "Читаем звук файла. Первая фраза появится после этого шага.",
     "transcribing_cpu": "Распознаём на процессоре…",
     "transcribing_cuda": "Распознаём на видеокарте…",
@@ -540,7 +569,12 @@ def hardware_summary(*, refresh: bool = False) -> dict:
     return summary
 
 
-def model_fit(model: str, hardware: dict) -> dict:
+def model_fit(
+    model: str,
+    hardware: dict,
+    *,
+    device_index: int | None = None,
+) -> dict:
     """Подходит ли модель этому устройству, по факту памяти и CPU.
 
     Оценка памяти - факт (сравнение с реальным ОЗУ). Оценка скорости -
@@ -550,6 +584,34 @@ def model_fit(model: str, hardware: dict) -> dict:
     spec = MODEL_CATALOG.get(model)
     if spec is None:
         return {"state": "unknown", "note": ""}
+    # When the probe has live free-memory telemetry, prefer it over the old
+    # total-RAM heuristic.  Keep the legacy path for partial/test snapshots
+    # that intentionally contain only the stable fields.
+    if any(
+        key in hardware
+        for key in (
+            "ram_available_gb",
+            "ramAvailableGb",
+            "cudaVramFreeGb",
+            "gpuVramFreeGb",
+            "gpus",
+        )
+    ):
+        from dotaudio.adapt import assess_whisper_model_fit
+
+        device = "cuda" if int(hardware.get("cuda_devices") or 0) > 0 else "cpu"
+        fit = assess_whisper_model_fit(
+            model,
+            hardware,
+            device=device,
+            device_index=device_index,
+        )
+        if fit.get("state") == "insufficient":
+            return {
+                "state": "tight",
+                "note": str(fit.get("reason") or "Недостаточно доступной памяти."),
+                "memory": fit,
+            }
     ram = hardware.get("ram_gb")
     threads = int(hardware.get("threads") or 0)
     cuda = int(hardware.get("cuda_devices") or 0)
@@ -574,6 +636,64 @@ def recommended_model(hardware: dict) -> str:
     from dotaudio.adapt import recommended_whisper
 
     return recommended_whisper(hardware)
+
+
+def hardware_validation(
+    model: str,
+    hardware: dict,
+    *,
+    device: str = "auto",
+    compute_type: str = "auto",
+) -> dict:
+    """Return the no-inference readiness plan used by the doctor and UI."""
+
+    from dotaudio.hardware import validate_hardware
+
+    return validate_hardware(
+        str(model),
+        hardware,
+        device=str(device or "auto"),
+        compute_type=str(compute_type or "auto"),
+    ).as_dict()
+
+
+def scale_gpu_setup_progress(
+    info: dict | None = None,
+    *,
+    start: float = 0.0,
+    span: float = 100.0,
+    require_total: bool = False,
+) -> float:
+    """Scale a backend percentage without fabricating progress.
+
+    ``-1`` is the UI contract for an indeterminate phase.  A value of zero
+    from a backend with no known total is not evidence that a measurable
+    operation has started, so model-loading callbacks stay indeterminate.
+    """
+
+    raw = dict(info or {})
+    if raw.get("indeterminate") is True:
+        return -1.0
+    try:
+        percent = float(raw.get("percent"))
+    except (TypeError, ValueError):
+        return -1.0
+    if not math.isfinite(percent) or not 0.0 <= percent <= 100.0:
+        return -1.0
+    if require_total and raw.get("determinate") is not True:
+        total = raw.get("total")
+        if total in (None, "", 0, 0.0):
+            total = raw.get("total_mb")
+        if total in (None, "", 0, 0.0):
+            total = raw.get("total_bytes")
+        try:
+            if float(total) <= 0:
+                return -1.0
+        except (TypeError, ValueError):
+            return -1.0
+    bounded_span = max(0.0, float(span))
+    bounded_start = max(0.0, min(100.0, float(start)))
+    return round(bounded_start + bounded_span * percent / 100.0, 2)
 
 
 class Controller(QObject):
@@ -637,9 +757,17 @@ class Controller(QObject):
     updateProgress = Signal("QVariantMap")
     updateFinished = Signal("QVariantMap")
     hardwareArrived = Signal(object)
+    translationModelsChanged = Signal()
+    # Подготовка модели обновляется чаще обычных настроек. Отдельные сигналы
+    # не заставляют QML заново читать историю, устройства и весь каталог.
+    modelChanged = Signal()
+    modelDownloadChanged = Signal()
+    modelPrepareStatusArrived = Signal(str, str)
+    modelLibraryArrived = Signal(object)
 
     def __init__(self, data_dir: Path, desktop):
         super().__init__()
+        self._data_dir = Path(data_dir)
         data_dir.mkdir(parents=True, exist_ok=True)
         self._file_log = FileLog(data_dir / "dotaudio.log")
         self._file_log.write("info", "Запуск DotAudio")
@@ -655,12 +783,35 @@ class Controller(QObject):
         self._vosk_engine: VoskEngine | None = None
         self._vosk_size: str = ""
         self._settings = {**DEFAULTS, **self.store.get_settings()}
-        self._translator = Translator(data_dir=data_dir)
+        self._translation_registry_error = ""
+        self._translation_reports: dict[str, dict] = {}
+        try:
+            self._translation_registry = ModelRegistry(
+                self._data_dir / "models" / "translation"
+            )
+        except ModelValidationError as exc:
+            # A broken user registry must not prevent ASR from starting.  It
+            # is surfaced through the model catalog and can be repaired by
+            # re-importing a valid model.
+            self._translation_registry_error = str(exc)
+            self._translation_registry = ModelRegistry(
+                self._data_dir / "models" / "translation", load=False
+            )
+        self._translator = Translator(
+            data_dir=data_dir,
+            registry=self._translation_registry,
+        )
         self._translate_notice_shown = False
         self._translate_preparing = False
         self._translate_cancel = threading.Event()
         self._translate_state = dict(self._translator.status())
         self._sync_speech_mode_settings(persist=False)
+        self._sync_translation_model(persist=False)
+        threading.Thread(
+            target=self._refresh_translation_reports,
+            name="dotaudio-translation-probe",
+            daemon=True,
+        ).start()
         saved_bindings = {
             "dictate": resolve_hotkey(str(self._settings["dictate_hotkey"])),
             "island": resolve_hotkey(str(self._settings["island_hotkey"])),
@@ -722,7 +873,8 @@ class Controller(QObject):
             "error": "", "status": "", "speakers": [], "diarization": False,
             "engine": "", "engineNote": "", "duration": 0.0,
             "segments": [], "sessionId": "", "progress": 0.0,
-            "origin": "", "trace": [],
+            "origin": "", "trace": [], "statusCode": "", "component": "",
+            "requestedDevice": "", "actualDevice": "", "elapsed": 0.0,
         }
         self._doctor = {
             "phase": "idle",
@@ -735,6 +887,7 @@ class Controller(QObject):
         }
         self._doctor_fix_pending = False
         self._trans_cancel = threading.Event()
+        self._trans_started_at = 0.0
         # sessionId с воркера до доставки QueuedConnection от transcribeTick.
         self._trans_result_session_id = ""
         self._trans_edit_undo: list[list[dict]] = []
@@ -759,6 +912,10 @@ class Controller(QObject):
             "phase": "idle",
             "model": self._settings["model"],
             "message": "Модель ещё не подготовлена",
+            "stage": "idle",
+            "determinate": False,
+            "percent": -1.0,
+            "elapsed_s": 0.0,
         }
         self._model_preparing = False
         self._model_download = {}
@@ -777,10 +934,24 @@ class Controller(QObject):
         self._model_prepare_done = threading.Event()
         self._prepared_model = ""
         self._model_prepare_error = ""
+        self._model_prepare_model = ""
+        self._model_pending_model = ""
+        self._model_prepare_serial = 0
+        self._model_prepare_started_at = 0.0
+        self._model_library_scan_serial = 0
         # Фоновый прогрев (и повтор после смены модели) включается только из
         # app.main: unit-тесты не должны скачивать Whisper при setSetting.
         self._warmup_enabled = False
-        self._model_library = [Engine.disk_status(name) for name in ("tiny", "base", "small", "medium", "large-v3", "turbo")]
+        self._model_library = [
+            {
+                "model": name,
+                "ready": False,
+                "bytes": 0,
+                "path": "",
+                "message": "Проверяем локальный кэш…",
+            }
+            for name in MODEL_CATALOG
+        ]
         # Сводка железа приехает фоном: импорт ctranslate2 для проверки CUDA
         # стоит сотни миллисекунд и не должен задерживать первый кадр окна.
         self._hardware = {
@@ -857,6 +1028,8 @@ class Controller(QObject):
         self.modelProgressArrived.connect(self._on_model_progress)
         self.modelDownloadProgress.connect(self._on_model_download_progress)
         self.modelFinished.connect(self._on_model_finished)
+        self.modelPrepareStatusArrived.connect(self._on_model_prepare_status)
+        self.modelLibraryArrived.connect(self._on_model_library_arrived)
         self.outputsArrived.connect(self._set_outputs)
         self.loopbacksArrived.connect(self._set_loopbacks)
         self.deviceTestLevelArrived.connect(self._on_device_test_level)
@@ -900,6 +1073,7 @@ class Controller(QObject):
         self.refreshLoopbacks()
         self._sync_watch_folder()
         self._record_log("system", "DotAudio запущен. Выберите модель или начните работу.")
+        self._refresh_model_library_async()
         recoverable = self.store.list_recoverable_sessions()
         if recoverable:
             self._record_log(
@@ -977,16 +1151,16 @@ class Controller(QObject):
     @Property("QVariantList", notify=logsChanged)
     def logs(self): return self._logs
 
-    @Property("QVariantMap", notify=changed)
+    @Property("QVariantMap", notify=modelChanged)
     def modelState(self): return self._model_state
 
-    @Property("QVariantList", notify=changed)
+    @Property("QVariantList", notify=modelChanged)
     def modelLibrary(self): return self._model_library
 
-    @Property(bool, notify=changed)
+    @Property(bool, notify=modelChanged)
     def modelPreparing(self): return self._model_preparing
 
-    @Property("QVariantMap", notify=changed)
+    @Property("QVariantMap", notify=modelDownloadChanged)
     def modelDownload(self): return self._model_download
 
     @Property("QVariantMap", notify=changed)
@@ -1002,7 +1176,11 @@ class Controller(QObject):
     def modelFit(self, model):
         """Пригодность модели этому устройству; читается вместе с hardware."""
 
-        return model_fit(str(model), self._hardware)
+        return model_fit(
+            str(model),
+            self._hardware,
+            device_index=self._settings.get("device_index"),
+        )
 
     def _probe_hardware(self) -> None:
         """Фоновая проба железа: обновляет сводку и рекомендацию."""
@@ -1086,6 +1264,27 @@ class Controller(QObject):
             return
         self.setSetting("device", value)
 
+    @Slot(int)
+    def selectGpuDevice(self, index: int) -> None:
+        """Pin Whisper to one CUDA ordinal exposed by the hardware probe."""
+
+        try:
+            selected = int(index)
+        except (TypeError, ValueError):
+            return
+        if selected < 0:
+            self.selectComputeDevice("auto")
+            return
+        if self._jobs or self._model_preparing or self._gpu_setup.get("busy"):
+            self._notice = "Дождитесь окончания текущей операции перед сменой GPU."
+            self.changed.emit()
+            return
+        self.setSetting("device_index", selected)
+        # An ordinal is meaningful only for CUDA.  setupGpu() is a no-op
+        # installation check when the runtime is already available and will
+        # still perform the normal model preflight before allocation.
+        self.setSetting("device", "cuda")
+
     @Slot()
     def setupGpu(self):
         """Скачать CUDA runtime при необходимости, включить GPU и прогреть модель."""
@@ -1114,11 +1313,10 @@ class Controller(QObject):
                 def progress(info):
                     # Runtime install - первая половина; подготовка модели - вторая.
                     phase = str(info.get("phase") or "")
-                    raw = float(info.get("percent") or 0.0)
                     if phase in {"check", "runtime", "register"}:
-                        scaled = min(55.0, raw * 0.55)
+                        scaled = scale_gpu_setup_progress(info, span=55.0)
                     else:
-                        scaled = 55.0 + min(45.0, raw * 0.45)
+                        scaled = scale_gpu_setup_progress(info, start=55.0, span=45.0)
                     payload = {
                         "phase": phase or "runtime",
                         "percent": scaled,
@@ -1240,34 +1438,49 @@ class Controller(QObject):
         self._model_prepare_done.clear()
         self._prepared_model = ""
         self._model_prepare_error = ""
+        self._model_prepare_model = model
+        self._model_pending_model = ""
+        self._model_prepare_started_at = time.monotonic()
+        self._model_prepare_serial += 1
+        self._model_download = {}
         self._model_preparing = True
         self._gpu_setup = {
-            "phase": "model",
-            "percent": 55.0,
-            "message": f"Готовим модель {model} на видеокарте…",
+            "phase": "model_loading",
+            "percent": -1.0,
+            "message": f"Загружаем модель {model} в видеопамять…",
             "busy": True,
             "error": "",
             "restartRequired": False,
         }
         self._model_state = {
-            "phase": "downloading",
+            "phase": "checking",
+            "stage": "checking_model_files",
             "model": model,
             "message": "Проверяем кэш и готовим модель на GPU…",
+            "determinate": False,
+            "percent": -1.0,
+            "elapsed_s": 0.0,
         }
         self._record_log("info", f"Подготовка модели {model} на CUDA.")
-        self.changed.emit()
+        self.modelDownloadChanged.emit()
+        self.modelChanged.emit()
 
         def prepare():
             try:
                 self.modelProgressArrived.emit(model, "Загружаем или проверяем файлы модели…")
 
                 def progress(info):
-                    raw = float((info or {}).get("percent") or 0.0)
+                    scaled = scale_gpu_setup_progress(
+                        info,
+                        start=55.0,
+                        span=45.0,
+                        require_total=True,
+                    )
                     self.modelDownloadProgress.emit(model, info)
                     self.gpuSetupProgress.emit(
                         {
                             "phase": "model",
-                            "percent": 55.0 + min(45.0, raw * 0.45),
+                            "percent": scaled,
                             "message": str((info or {}).get("message") or f"Модель {model}…"),
                             "busy": True,
                             "error": "",
@@ -1275,10 +1488,44 @@ class Controller(QObject):
                         }
                     )
 
+                def status(value):
+                    self.statusArrived.emit(value)
+                    if value in {"checking_model_files", "loading_model", "allocating_model"}:
+                        self.gpuSetupProgress.emit(
+                            {
+                                "phase": (
+                                    "model_loading"
+                                    if value != "checking_model_files"
+                                    else "model_check"
+                                ),
+                                "percent": -1.0,
+                                "message": (
+                                    "Проверяем файлы модели…"
+                                    if value == "checking_model_files"
+                                    else f"Загружаем модель {model} в видеопамять…"
+                                ),
+                                "busy": True,
+                                "error": "",
+                                "restartRequired": False,
+                            }
+                        )
+                    elif value == "model_ready":
+                        self.gpuSetupProgress.emit(
+                            {
+                                "phase": "model",
+                                "percent": 100.0,
+                                "message": f"Модель {model} отвечает на GPU.",
+                                "busy": True,
+                                "error": "",
+                                "restartRequired": False,
+                            }
+                        )
+
                 device = self.engine.prepare(
                     config,
-                    lambda status: self.statusArrived.emit(status),
+                    status,
                     progress,
+                    cancel=self._prepare_cancel,
                 )
                 if self._prepare_cancel.is_set():
                     self.modelFinished.emit(model, "", "Подготовка отменена")
@@ -1298,8 +1545,9 @@ class Controller(QObject):
                         self.statusArrived.emit("gpu_unavailable_falling_back_cpu")
                         fallback_device = self.engine.prepare(
                             replace(config, device="cpu"),
-                            lambda status: self.statusArrived.emit(status),
+                            status,
                             progress,
+                            cancel=self._prepare_cancel,
                         )
                 except Exception:  # noqa: BLE001
                     fallback_device = ""
@@ -1692,6 +1940,13 @@ class Controller(QObject):
 
     @Property(bool, notify=changed)
     def translateModelReady(self):
+        descriptor = getattr(self, "_translation_descriptor", lambda: None)()
+        if descriptor is not None:
+            return bool(
+                (getattr(self, "_translation_reports", {}).get(descriptor.id) or {}).get(
+                    "valid"
+                )
+            )
         return bool(self._translate_state.get("ready"))
 
     def _mt_pair(self) -> str:
@@ -1702,6 +1957,136 @@ class Controller(QObject):
 
     def _mt_label(self) -> str:
         return "RU→EN" if self._mt_pair() == "ru-en" else "EN→RU"
+
+    @Property("QVariantList", notify=translationModelsChanged)
+    def translationModels(self):
+        """Registered local CTranslate2 translation models for the UI."""
+
+        registry = getattr(self, "_translation_registry", None)
+        if registry is None:
+            return []
+        rows = []
+        for descriptor in registry.list():
+            report = self._translation_reports.get(descriptor.id) or {
+                "valid": False,
+                "errors": ["Проверка модели ещё выполняется."],
+            }
+            rows.append(
+                {
+                    **descriptor.to_dict(),
+                    "pair": descriptor.pair.code,
+                    "ready": bool(report.get("valid")),
+                    "validation": list(report.get("errors") or []),
+                }
+            )
+        return rows
+
+    def _refresh_translation_reports(self) -> None:
+        registry = getattr(self, "_translation_registry", None)
+        if registry is None:
+            return
+        reports: dict[str, dict] = {}
+        for descriptor in registry.list():
+            try:
+                reports[descriptor.id] = descriptor.validate().as_dict()
+            except Exception as exc:  # noqa: BLE001
+                reports[descriptor.id] = {
+                    "valid": False,
+                    "errors": [str(exc) or exc.__class__.__name__],
+                }
+        self._translation_reports = reports
+        self.translationModelsChanged.emit()
+
+    @Property("QVariantMap", notify=translationModelsChanged)
+    def translationModelCatalogState(self):
+        registry = getattr(self, "_translation_registry", None)
+        return {
+            "selected": str(self._settings.get("translation_model_id") or ""),
+            "count": len(registry.list()) if registry is not None else 0,
+            "error": str(getattr(self, "_translation_registry_error", "") or ""),
+        }
+
+    @Slot(str, str, str, str)
+    def registerTranslationModel(
+        self,
+        path: str,
+        model_id: str,
+        source_language: str,
+        target_language: str,
+    ) -> None:
+        """Validate and persist a user-owned CTranslate2 translation model."""
+
+        registry = getattr(self, "_translation_registry", None)
+        if registry is None:
+            self._notice = "Каталог пользовательских моделей недоступен."
+            self.changed.emit()
+            return
+        try:
+            descriptor = registry.register_local(
+                Path(str(path)).expanduser(),
+                model_id=str(model_id),
+                source_language=str(source_language),
+                target_language=str(target_language),
+                label=str(model_id),
+            )
+        except (ModelValidationError, OSError, ValueError) as exc:
+            self._notice = f"Модель не добавлена: {exc}"
+            self._record_log("warning", self._notice)
+            self.changed.emit()
+            return
+        self._translation_registry_error = ""
+        self._settings["translation_model_id"] = descriptor.id
+        self._sync_translation_model(persist=False)
+        self.store.save_settings(self._settings)
+        self._translator.clear()
+        self._translate_state = {
+            "ready": False,
+            "phase": "checking",
+            "message": "Проверяем пользовательскую модель перевода…",
+        }
+        self._notice = f"Добавлена модель перевода: {descriptor.label} ({descriptor.pair.code})."
+        self._record_log("success", self._notice)
+        self.translationModelsChanged.emit()
+        threading.Thread(
+            target=self._refresh_translation_reports,
+            name="dotaudio-translation-probe",
+            daemon=True,
+        ).start()
+        self.changed.emit()
+
+    @Slot()
+    def importTranslationModel(self) -> None:
+        """Open a small guided import flow for a local CTranslate2 folder."""
+
+        path = QFileDialog.getExistingDirectory(
+            None,
+            "Выберите папку CTranslate2-модели перевода",
+            str(self._data_dir / "models" / "translation"),
+        )
+        if not path:
+            return
+        folder = Path(path)
+        default_id = re.sub(r"[^a-z0-9._-]+", "-", folder.name.casefold()).strip("-") or "custom-translation"
+        model_id, accepted = QInputDialog.getText(
+            None,
+            "Идентификатор модели",
+            "Латинский id:",
+            text=default_id,
+        )
+        if not accepted:
+            return
+        source, accepted = QInputDialog.getText(
+            None, "Язык исходной речи", "Код языка (например en или zh):", text="en"
+        )
+        if not accepted:
+            return
+        target, accepted = QInputDialog.getText(
+            None, "Язык результата", "Код языка (например ru):", text="ru"
+        )
+        if not accepted:
+            return
+        self.registerTranslationModel(path, model_id, source, target)
+
 
     @Slot()
     def prepareTranslateModel(self):
@@ -1777,23 +2162,85 @@ class Controller(QObject):
     def _sync_speech_mode_settings(self, *, persist: bool = True) -> None:
         """Keep speech_mode, language and task aligned after load or edit."""
 
+        if str(self._settings.get("translation_model_id") or "").strip():
+            descriptor = self._translation_descriptor()
+            if descriptor is not None:
+                self._settings["language"] = descriptor.source_language
+                self._settings["task"] = "transcribe"
+                if persist:
+                    self.store.save_settings(self._settings)
+                return
         raw = self.store.get_settings() if hasattr(self, "store") else {}
         saved_mode = raw.get("speech_mode") if isinstance(raw, dict) else None
-        if saved_mode not in ("ru", "en", "en_ru", "ru_en"):
+        if saved_mode not in ("ru", "en", "multilingual", "en_ru", "ru_en"):
             mode = speech_mode_from_language_task(
                 self._settings.get("language"), self._settings.get("task")
             )
         else:
             mode = normalize_speech_mode(self._settings.get("speech_mode"))
-        language, task = language_task_for(mode)
+        if mode == "multilingual":
+            language = str(self._settings.get("language") or "auto")
+            task = "transcribe"
+        else:
+            language, task = language_task_for(mode)
         self._settings["speech_mode"] = mode
         self._settings["language"] = language
         self._settings["task"] = task
         if persist:
             self.store.save_settings(self._settings)
 
+    def _translation_descriptor(self):
+        registry = getattr(self, "_translation_registry", None)
+        model_id = str(self._settings.get("translation_model_id") or "").strip()
+        if registry is None or not model_id:
+            return None
+        return registry.get(model_id)
+
+    def _sync_translation_model(self, *, persist: bool = True) -> None:
+        """Apply the selected custom pair without making it a hidden default."""
+
+        descriptor = self._translation_descriptor()
+        if descriptor is None and str(self._settings.get("translation_model_id") or "").strip():
+            self._settings["translation_model_id"] = ""
+            self._translation_registry_error = (
+                "Выбранная пользовательская модель перевода больше не зарегистрирована."
+            )
+        translator = getattr(self, "_translator", None)
+        if translator is not None:
+            translator.set_model(descriptor)
+        if descriptor is not None:
+            self._settings["language"] = descriptor.source_language
+            self._settings["task"] = "transcribe"
+        if persist and hasattr(self, "store"):
+            self.store.save_settings(self._settings)
+
     def _translate_segment(self, segment: dict) -> dict:
-        """Post-ASR translation on the worker thread when speech_mode needs it."""
+        """Post-ASR translation on the worker when a custom model or speech_mode needs it."""
+
+        descriptor = self._translation_descriptor()
+        if descriptor is not None:
+            if not self._translator.ready():
+                if not self._translate_notice_shown:
+                    self._translate_notice_shown = True
+                    self.logArrived.emit(
+                        "warning",
+                        "Пользовательская модель перевода не прошла проверку; показан исходный текст.",
+                    )
+                return segment
+            updated = apply_translation(
+                segment,
+                descriptor.source_language,
+                descriptor.target_language,
+                translator=self._translator,
+            )
+            error = self._translator.last_error
+            if error and not self._translate_notice_shown:
+                self._translate_notice_shown = True
+                self.logArrived.emit(
+                    "warning",
+                    f"Пользовательский перевод не удался, показан исходный текст: {error}",
+                )
+            return updated
 
         mode = self._settings.get("speech_mode")
         if not needs_post_translate(mode):
@@ -1955,9 +2402,14 @@ class Controller(QObject):
             return
         choices = {
             "model": ("tiny", "base", "small", "medium", "large-v3", "turbo"),
-            "device": ("auto", "cpu", "cuda"), "language": ("auto", "ru", "en", "de", "es", "fr", "zh"),
+            "device": ("auto", "cpu", "cuda"),
+            "language": (
+                "auto", "ru", "en", "de", "es", "fr", "zh", "ja", "ko",
+                "it", "pt", "pl", "uk", "tr", "ar", "hi", "nl", "cs",
+                "sv", "da", "fi", "no", "el", "he", "id", "vi", "th",
+            ),
             "task": ("transcribe", "translate"), "backend": ("local", "remote"),
-            "speech_mode": ("ru", "en", "en_ru", "ru_en"),
+            "speech_mode": ("ru", "en", "multilingual", "en_ru", "ru_en"),
             "source": ("microphone", "system"), "live_source": ("microphone", "system", "mixed"),
             "live_sensitivity": ("speech", "everything"),
             "live_draft_model": ("auto", "off", "tiny", "base", "small"),
@@ -1973,6 +2425,22 @@ class Controller(QObject):
         }
         if name in choices and value not in choices[name]:
             return
+        if name == "translation_model_id":
+            raw_model_id = str(value or "").strip()
+            registry = getattr(self, "_translation_registry", None)
+            if raw_model_id and (registry is None or registry.get(raw_model_id) is None):
+                return
+            value = raw_model_id
+        if name == "device_index":
+            if value is None or str(value).strip() in {"", "-1", "None"}:
+                value = None
+            else:
+                try:
+                    value = int(value)
+                except (TypeError, ValueError):
+                    return
+                if value < 0:
+                    return
         if name == "backend" and value == "remote":
             # Внешний ASR только по явному opt-in: иначе аудио не покидает машину.
             import os
@@ -1990,6 +2458,8 @@ class Controller(QObject):
                 )
             except ValueError:
                 return
+        if name == "model_prompt":
+            value = " ".join(str(value or "").split())[:700]
         if name in (
             "caption_overlay", "auto_paste", "dictate_hold", "island_click_through",
             "island_snap", "caption_autohide", "caption_locked", "reduce_motion",
@@ -1997,8 +2467,28 @@ class Controller(QObject):
             "live_greedy_finals", "gpu_hint_dismissed", "setup_completed",
             "watch_folder_enabled", "history_semantic",
             "update_check_enabled", "update_auto_prompt",
+            "noise_reduction",
         ):
             value = bool(value)
+        if name in (
+            "live_preview_window_seconds",
+            "live_preview_interval_seconds",
+            "noise_reduction_strength",
+            "noise_highpass_hz",
+        ):
+            try:
+                value = float(value)
+            except (TypeError, ValueError):
+                return
+            limits = {
+                "live_preview_window_seconds": (0.4, 8.0),
+                "live_preview_interval_seconds": (0.05, 4.0),
+                "noise_reduction_strength": (0.0, 1.0),
+                "noise_highpass_hz": (0.0, 7200.0),
+            }
+            lower, upper = limits[name]
+            if not lower <= value <= upper:
+                return
         if name in (
             "caption_x", "caption_y", "caption_screen",
             "app_x", "app_y", "app_w", "app_h",
@@ -2011,12 +2501,25 @@ class Controller(QObject):
             return
         if name == "app_h" and value < 480:
             return
+        previous_model = str(self._settings.get("model") or "")
+        previous_value = self._settings.get(name)
         source_changed = (
             name in {"live_source", "input_device", "loopback_device", "output_device"}
             and self._settings.get(name) != value
         )
         self._settings[name] = value
+        if name == "device" and value != "cuda":
+            # Auto/CPU means «do not pin to a previous adapter».  Leaving the
+            # index behind made the next explicit CUDA selection unexpectedly
+            # reuse an old multi-GPU choice.
+            self._settings["device_index"] = None
         if name == "speech_mode":
+            had_custom = bool(str(self._settings.get("translation_model_id") or "").strip())
+            self._settings["translation_model_id"] = ""
+            if had_custom:
+                drop_model = getattr(self._translator, "set_model", None)
+                if callable(drop_model):
+                    drop_model(None)
             language, task = language_task_for(value)
             self._settings["language"] = language
             self._settings["task"] = task
@@ -2026,13 +2529,30 @@ class Controller(QObject):
             self._translate_state = dict(self._translator.status(pair))
             if needs_post_translate(value) and not self._translator.ready(pair):
                 QTimer.singleShot(0, self.prepareTranslateModel)
-        elif name in ("language", "task"):
-            # Старый UI и тесты ещё пишут language/task напрямую.
-            # en_ru из пары language+task не восстанавливается - остаётся en.
-            self._settings["speech_mode"] = speech_mode_from_language_task(
-                self._settings.get("language"), self._settings.get("task")
-            )
+        elif name == "translation_model_id":
+            self._sync_translation_model(persist=False)
             self._translate_notice_shown = False
+            self._translator.clear()
+            descriptor = self._translation_descriptor()
+            if descriptor is not None:
+                report = getattr(self, "_translation_reports", {}).get(descriptor.id) or {}
+                self._translate_state = {
+                    "ready": bool(report.get("valid")),
+                    "phase": "ready" if report.get("valid") else "checking",
+                    "message": (
+                        "Пользовательская модель перевода готова."
+                        if report.get("valid")
+                        else "Проверяем пользовательскую модель перевода…"
+                    ),
+                }
+        elif name in ("language", "task"):
+            if self._translation_descriptor() is None:
+                # Старый UI и тесты ещё пишут language/task напрямую.
+                # en_ru из пары language+task не восстанавливается - остаётся en.
+                self._settings["speech_mode"] = speech_mode_from_language_task(
+                    self._settings.get("language"), self._settings.get("task")
+                )
+                self._translate_notice_shown = False
         if name == "live_source":
             self._settings["source"] = value if value in ("microphone", "system") else "system"
         elif name == "source":
@@ -2046,6 +2566,12 @@ class Controller(QObject):
             current = str(self._settings.get("model") or "")
             if PROFILE_FOR_MODEL.get(current) != value:
                 self._settings["model"] = MODEL_BY_PROFILE[value]
+        selected_model = str(self._settings.get("model") or "")
+        model_changed = selected_model != previous_model
+        preparation_target_changed = model_changed or (
+            name in {"device", "backend", "live_engine", "vosk_size"}
+            and previous_value != value
+        )
         if source_changed:
             # Проверка относится ровно к тому устройству, которое было открыто.
             # После смены входа старый «готово» нельзя оставлять рядом с кнопкой
@@ -2059,16 +2585,56 @@ class Controller(QObject):
             self._sync_watch_folder()
         if name == "history_semantic":
             self.refreshHistory(self._query)
-        if name == "model":
+        if preparation_target_changed and self._model_preparing:
+            active_model = str(
+                getattr(self, "_model_prepare_model", "")
+                or self._model_state.get("model")
+                or ""
+            )
+            # Keep only the latest choice. The current native load is
+            # cancelled cooperatively; its completion starts this target.
+            if active_model != selected_model or self._model_pending_model or not model_changed:
+                self._model_pending_model = selected_model
+                self._prepare_cancel.set()
+                self._model_download = {}
+                self._model_state = {
+                    "phase": "queued",
+                    "stage": "queued",
+                    "model": selected_model,
+                    "message": (
+                        f"Обновляем подготовку {selected_model}… "
+                        "завершаем текущую подготовку"
+                    ),
+                    "determinate": False,
+                    "percent": -1.0,
+                    "elapsed_s": 0.0,
+                }
+                self._record_log(
+                    "info",
+                    (
+                        f"Запрошено переключение модели: {selected_model}."
+                        if model_changed
+                        else f"Запрошено обновление подготовки: {name}."
+                    ),
+                )
+                self.modelDownloadChanged.emit()
+                self.modelChanged.emit()
+        elif model_changed:
+            self._model_pending_model = ""
             self._model_state = {
                 "phase": "idle",
-                "model": str(value),
+                "stage": "idle",
+                "model": selected_model,
                 "message": "Модель выбрана и ждёт подготовки",
+                "determinate": False,
+                "percent": -1.0,
+                "elapsed_s": 0.0,
             }
-            self._record_log("info", f"Выбрана модель: {value}")
+            self._record_log("info", f"Выбрана модель: {selected_model}")
+            self.modelChanged.emit()
         elif name in (
             "device", "backend", "source", "live_source", "language", "task",
-            "speech_mode", "live_sensitivity",
+            "speech_mode", "live_sensitivity", "device_index",
         ):
             self._record_log("info", f"Настройка {name}: {value}")
         # Смена Live-движка или модели - сразу греем в фоне, чтобы кнопка
@@ -2140,9 +2706,20 @@ class Controller(QObject):
     def _config(self, media_mode=False, live_stream=False):
         values = {key: self._settings[key] for key in
                   ("model", "device", "language", "task", "backend", "server_url", "profile")}
-        language, task = language_task_for(self._settings.get("speech_mode"))
-        values["language"] = language
-        values["task"] = task
+        # Older settings files and focused unit-test fixtures may not contain
+        # the optional GPU ordinal yet.
+        values["device_index"] = self._settings.get("device_index")
+        descriptor = getattr(self, "_translation_descriptor", lambda: None)()
+        if descriptor is not None:
+            values["language"] = descriptor.source_language
+            values["task"] = "transcribe"
+        elif normalize_speech_mode(self._settings.get("speech_mode")) == "multilingual":
+            values["language"] = str(self._settings.get("language") or "auto")
+            values["task"] = "transcribe"
+        else:
+            language, task = language_task_for(self._settings.get("speech_mode"))
+            values["language"] = language
+            values["task"] = task
         if live_stream:
             values["live_sensitivity"] = str(self._settings["live_sensitivity"])
             # Live: greedy всегда. Beam профиля оставляем файлам и диктовке;
@@ -2156,11 +2733,24 @@ class Controller(QObject):
         if str(values.get("backend") or "local") == "remote":
             values["initial_prompt"] = ""
         else:
-            values["initial_prompt"] = "; ".join(
+            prompt_parts = [
+                " ".join(str(self._settings.get("model_prompt") or "").split())
+            ]
+            prompt_parts.extend(
                 str(entry.get("term", "")).strip()
-                for entry in self.dictionary
+                for entry in self._settings.get("dictionary", [])
                 if isinstance(entry, dict) and str(entry.get("term", "")).strip()
             )
+            values["initial_prompt"] = "; ".join(
+                item for item in prompt_parts if item
+            )[:700]
+        values["noise_reduction"] = bool(self._settings.get("noise_reduction"))
+        values["noise_reduction_strength"] = float(
+            self._settings.get("noise_reduction_strength") or 0.75
+        )
+        values["noise_highpass_hz"] = float(
+            self._settings.get("noise_highpass_hz") or 0.0
+        )
         return RecognitionConfig(
             **values, media_mode=bool(media_mode), live_stream=bool(live_stream)
         )
@@ -2388,6 +2978,49 @@ class Controller(QObject):
         return result
 
     def _set_status(self, value):
+        # Preparation runs without a transcription job, so the old handler
+        # only changed the global status and the model card stayed on a vague
+        # 55% label.  Keep a separate, honest stage for the model workflow.
+        model_updated = False
+        if getattr(self, "_model_preparing", False) and value in {
+            "preparing_vad",
+            "checking_model_files",
+            "loading_model",
+            "allocating_model",
+            "gpu_unavailable_falling_back_cpu",
+        }:
+            active_model = str(
+                getattr(self, "_model_prepare_model", "")
+                or self._model_state.get("model")
+                or self._settings.get("model")
+            )
+            pending = str(getattr(self, "_model_pending_model", "") or "")
+            cancelled = bool(
+                getattr(self, "_prepare_cancel", None) is not None
+                and self._prepare_cancel.is_set()
+            )
+            if not cancelled and (not pending or pending == active_model):
+                phase, message = self._model_stage_payload(str(value))
+                self._model_state = {
+                    **self._model_state,
+                    "phase": phase,
+                    "stage": value,
+                    "model": active_model,
+                    "message": message,
+                    "determinate": False,
+                    "percent": -1.0,
+                    "elapsed_s": round(
+                        max(
+                            0.0,
+                            time.monotonic()
+                            - float(getattr(self, "_model_prepare_started_at", 0.0) or 0.0),
+                        ),
+                        1,
+                    ),
+                }
+                self._status = STATUS_LABELS.get(str(value), message)
+                model_updated = True
+                self.modelChanged.emit()
         if self._jobs:
             label = STATUS_LABELS.get(value, value)
             if self.liveActive:
@@ -2432,6 +3065,9 @@ class Controller(QObject):
             if value != self._last_status:
                 self._last_status = value
                 self._record_log("info", label)
+        if model_updated:
+            self.statusChanged.emit()
+            return
         self.changed.emit()
 
     def _record_log(self, tone, message):
@@ -2468,6 +3104,29 @@ class Controller(QObject):
         )
         tone = "error" if is_error else "info"
         self._trans_state["status"] = label
+        self._trans_state["statusCode"] = str(raw)
+        if self._trans_state.get("phase") == "working":
+            self._trans_state["elapsed"] = max(
+                0.0,
+                time.monotonic()
+                - float(getattr(self, "_trans_started_at", 0.0) or 0.0),
+            )
+        component_by_status = {
+            "checking_model_files": "model",
+            "loading_model": "model",
+            "allocating_model": "model",
+            "reading_audio": "audio",
+            "transcribing_cpu": "asr",
+            "transcribing_cuda": "asr",
+            "uploading": "asr",
+            "gpu_unavailable_falling_back_cpu": "asr",
+        }
+        if str(raw) in component_by_status:
+            self._trans_state["component"] = component_by_status[str(raw)]
+        if str(raw) == "transcribing_cpu":
+            self._trans_state["actualDevice"] = "cpu"
+        elif str(raw) == "transcribing_cuda":
+            self._trans_state["actualDevice"] = "cuda"
         if is_error:
             self._trans_state["error"] = label
         self._append_trans_trace(tone, label)
@@ -2494,43 +3153,253 @@ class Controller(QObject):
         self._record_log(tone, message)
         self.changed.emit()
 
-    def _on_model_progress(self, model, message):
-        self._model_state = {
-            "phase": "downloading",
-            "model": model,
-            "message": message,
+    def _model_prepare_event_is_current(self, model: str) -> bool:
+        """Reject progress from a preparation that was superseded by a switch."""
+
+        if not getattr(self, "_model_preparing", False):
+            return False
+        if getattr(self, "_prepare_cancel", None) is not None and self._prepare_cancel.is_set():
+            return False
+        active = str(getattr(self, "_model_prepare_model", "") or "")
+        if active and active != str(model):
+            return False
+        pending = str(getattr(self, "_model_pending_model", "") or "")
+        return not pending or pending == str(model)
+
+    @staticmethod
+    def _model_stage_payload(value: str) -> tuple[str, str]:
+        messages = {
+            "preparing_vad": "Подготавливаем фильтр речи перед запуском…",
+            "checking_model_files": "Проверяем файлы модели в локальном кэше…",
+            "loading_model": "Готовим модель к загрузке в память…",
+            "allocating_model": (
+                "Загружаем модель в память видеокарты… "
+                "процент недоступен, ждём ответа CUDA"
+            ),
+            "gpu_unavailable_falling_back_cpu": (
+                "Видеокарта не ответила, безопасно переходим на процессор…"
+            ),
+            "model_ready": "Модель отвечает и готова к работе.",
         }
-        self._record_log("info", message)
-        self.changed.emit()
+        phases = {
+            "preparing_vad": "preparing",
+            "checking_model_files": "checking",
+            "loading_model": "loading",
+            "allocating_model": "loading",
+            "gpu_unavailable_falling_back_cpu": "fallback",
+            "model_ready": "ready",
+        }
+        return phases.get(value, "preparing"), messages.get(value, STATUS_LABELS.get(value, value))
+
+    def _on_model_prepare_status(self, model, value):
+        if not self._model_prepare_event_is_current(str(model)):
+            return
+        phase, message = self._model_stage_payload(str(value))
+        self._model_state = {
+            **self._model_state,
+            "phase": phase,
+            "stage": str(value),
+            "model": str(model),
+            "message": message,
+            "determinate": False,
+            "percent": -1.0,
+            "elapsed_s": round(
+                max(0.0, time.monotonic() - self._model_prepare_started_at), 1
+            ),
+        }
+        label = STATUS_LABELS.get(str(value), message)
+        self._status = label
+        if str(value) != getattr(self, "_last_model_stage", ""):
+            self._last_model_stage = str(value)
+            self._record_log("info", label)
+        self.statusChanged.emit()
+        self.modelChanged.emit()
+
+    def _on_model_progress(self, model, message):
+        if not self._model_prepare_event_is_current(str(model)):
+            return
+        self._model_state = {
+            **self._model_state,
+            "phase": "checking",
+            "stage": "checking_model_files",
+            "model": str(model),
+            "message": str(message),
+            "determinate": False,
+            "percent": -1.0,
+            "elapsed_s": round(
+                max(0.0, time.monotonic() - self._model_prepare_started_at), 1
+            ),
+        }
+        self._status = str(message)
+        self._record_log("info", str(message))
+        self.statusChanged.emit()
+        self.modelChanged.emit()
 
     def _on_model_download_progress(self, model, info):
         # Проценты и скорость считает трекер загрузки в движке по факту
         # полученных байтов; сюда прилетает уже готовый снимок ~3 раза в
         # секунду. Состояние гонки не боится: снимок словарь.
-        self._model_download = {"model": str(model), **dict(info or {})}
-        self.changed.emit()
+        if self._model_preparing and not self._model_prepare_event_is_current(str(model)):
+            return
+        payload = dict(info or {})
+        self._model_download = {"model": str(model), **payload}
+        self.modelDownloadChanged.emit()
+        if not self._model_preparing:
+            return
+        phase = str(payload.get("phase") or "download")
+        if phase != "download":
+            return
+        percent = payload.get("percent")
+        determinate = isinstance(percent, (int, float)) and float(percent) >= 0
+        self._model_state = {
+            **self._model_state,
+            "phase": "downloading",
+            "stage": "download",
+            "model": str(model),
+            "message": (
+                f"Скачиваем файлы модели: {float(percent):.1f}%"
+                if determinate
+                else "Скачиваем файлы модели… размер пока неизвестен"
+            ),
+            "determinate": determinate,
+            "percent": float(percent) if determinate else -1.0,
+            "received_mb": float(payload.get("received_mb") or 0.0),
+            "total_mb": float(payload.get("total_mb") or 0.0),
+            "speed_mb_s": float(payload.get("speed_mb_s") or 0.0),
+            "elapsed_s": round(
+                max(0.0, time.monotonic() - self._model_prepare_started_at), 1
+            ),
+        }
+        self._status = self._model_state["message"]
+        self.statusChanged.emit()
+        self.modelChanged.emit()
 
     def _on_model_finished(self, model, device, error):
-        self._model_preparing = False
-        self._model_download = {}
-        self._prepared_model = "" if error else model
-        self._model_prepare_error = str(error or "")
+        model = str(model)
+        if (
+            getattr(self, "_model_prepare_model", "")
+            and model != str(self._model_prepare_model)
+        ):
+            return
+        raw_error = str(error or "")
+        pending = str(getattr(self, "_model_pending_model", "") or "")
+        cancelled = bool(raw_error) and "отмен" in raw_error.casefold()
+
         self._model_prepare_done.set()
-        self._model_library = [Engine.disk_status(name) for name in ("tiny", "base", "small", "medium", "large-v3", "turbo")]
-        if error:
-            self._model_state = {"phase": "error", "model": model, "message": error}
-            self._record_log("error", error)
+        self._model_download = {}
+        self.modelDownloadChanged.emit()
+
+        # A switch is a small queue, not an error. The old native constructor
+        # may take a while to return; only then is it safe to ask Engine for the
+        # next model because it deliberately keeps one instance in memory.
+        if pending:
+            self._model_preparing = False
+            self._prepared_model = ""
+            self._model_prepare_error = ""
+            self._model_prepare_model = ""
+            self._model_pending_model = pending
+            self._model_prepare_started_at = 0.0
+            self._model_state = {
+                "phase": "queued",
+                "stage": "queued",
+                "model": pending,
+                "message": f"Переключаемся на {pending}… готовим после освобождения памяти",
+                "determinate": False,
+                "percent": -1.0,
+                "elapsed_s": 0.0,
+            }
+            self._status = self._model_state["message"]
+            self._record_log("info", f"Предыдущая модель освобождена, запускаем {pending}.")
+            self.statusChanged.emit()
+            self.modelChanged.emit()
+            QTimer.singleShot(0, self.prepareSelectedModel)
+            return
+
+        self._model_preparing = False
+        self._model_prepare_model = ""
+        self._model_prepare_started_at = 0.0
+        self._prepared_model = "" if raw_error else model
+        self._model_prepare_error = raw_error
+        if raw_error:
+            if cancelled or self._prepare_cancel.is_set():
+                self._model_state = {
+                    "phase": "cancelled",
+                    "stage": "cancelled",
+                    "model": model,
+                    "message": "Подготовка модели остановлена. Её можно запустить снова.",
+                    "error": raw_error,
+                    "determinate": False,
+                    "percent": -1.0,
+                    "elapsed_s": 0.0,
+                }
+                self._status = self._model_state["message"]
+                self._record_log("warning", f"Подготовка модели {model} остановлена.")
+            else:
+                friendly = explain_transcribe_error(raw_error)
+                self._model_state = {
+                    "phase": "error",
+                    "stage": "error",
+                    "model": model,
+                    "message": friendly,
+                    "error": raw_error,
+                    "determinate": False,
+                    "percent": -1.0,
+                    "elapsed_s": 0.0,
+                }
+                self._status = friendly
+                self._record_log("error", friendly)
         else:
             placement = "на сервере" if device == "remote" else f"на {device}"
             message = f"Модель {model} готова {placement}."
-            self._model_state = {"phase": "ready", "model": model, "message": message}
+            self._model_state = {
+                "phase": "ready",
+                "stage": "ready",
+                "model": model,
+                "message": message,
+                "determinate": True,
+                "percent": 100.0,
+                "elapsed_s": 0.0,
+            }
+            self._status = message
             self._record_log("success", message)
             self._adopt_runtime_device(device)
             self._arm_idle_model_release()
-        self.changed.emit()
+        self.statusChanged.emit()
+        self.modelChanged.emit()
+        self._refresh_model_library_async()
         if getattr(self, "_doctor_fix_pending", False):
             self._doctor_fix_pending = False
             QTimer.singleShot(0, self.runTranscriptDoctor)
+
+    def _on_model_library_arrived(self, payload) -> None:
+        data = dict(payload or {})
+        if int(data.get("serial") or 0) != self._model_library_scan_serial:
+            return
+        library = data.get("items")
+        if not isinstance(library, list):
+            return
+        self._model_library = list(library)
+        self.modelChanged.emit()
+
+    def _refresh_model_library_async(self) -> None:
+        """Read cache metadata away from the Qt thread."""
+
+        self._model_library_scan_serial += 1
+        serial = self._model_library_scan_serial
+        names = tuple(MODEL_CATALOG)
+
+        def scan() -> None:
+            try:
+                items = [Engine.disk_status(name) for name in names]
+            except Exception:
+                return
+            self.modelLibraryArrived.emit({"serial": serial, "items": items})
+
+        threading.Thread(
+            target=scan,
+            name="dotaudio-model-cache-scan",
+            daemon=True,
+        ).start()
 
     def _adopt_runtime_device(self, device) -> None:
         """Если Whisper ушёл на CPU, не оставлять в настройках сломанный cuda."""
@@ -2539,9 +3408,15 @@ class Controller(QObject):
         if actual != "cpu":
             return
         current = str(self._settings.get("device") or "auto")
-        if current != "cuda":
+        selected_index = self._settings.get("device_index")
+        if current != "cuda" and selected_index is None:
             return
-        self._settings["device"] = "cpu"
+        # A pinned adapter that failed must not be retried on every next Live
+        # window.  Explicit CUDA falls back to CPU; Auto keeps Auto but drops
+        # the pin so its next probe may choose a different working path.
+        if current == "cuda":
+            self._settings["device"] = "cpu"
+        self._settings["device_index"] = None
         try:
             self.store.save_settings(self._settings)
         except Exception:  # noqa: BLE001
@@ -2550,7 +3425,11 @@ class Controller(QObject):
             "warning",
             "Откат: видеокарта не приняла Whisper, включён процессор.",
         )
-        self._notice = "Видеокарта не подошла для Whisper. Включён процессор."
+        self._notice = (
+            "Видеокарта не подошла для Whisper. Включён процессор."
+            if current == "cuda"
+            else "Выбранная видеокарта не подошла для Whisper. Пин снят, оставлен режим Авто."
+        )
 
     def _set_level(self, value):
         self._level = max(0.0, min(1.0, value)) if self.recording else 0.0
@@ -3000,6 +3879,13 @@ class Controller(QObject):
 
     def _tick(self):
         self._sync_process_priority()
+        if self._model_preparing and self._model_prepare_started_at:
+            state = dict(self._model_state)
+            state["elapsed_s"] = round(
+                max(0.0, time.monotonic() - self._model_prepare_started_at), 1
+            )
+            self._model_state = state
+            self.modelChanged.emit()
         if self._jobs:
             if self.liveActive and self._capture_started_at is None:
                 return
@@ -3060,7 +3946,9 @@ class Controller(QObject):
         if self._draft_engine is None:
             self._draft_engine = Engine()
         engine = self._draft_engine
-        if not engine.has_cached_model(draft, config.device):
+        if not engine.has_cached_model(
+            draft, config.device, config.device_index
+        ):
             # Прогрев в фоне: захват уже идёт, а первое окно черновика
             # подождёт загрузку само, не блокируя интерфейс.
             def warm() -> None:
@@ -3107,9 +3995,13 @@ class Controller(QObject):
             "phase": "idle",
             "model": self._settings["model"],
             "message": "Модель выгружена после 10 минут простоя.",
+            "stage": "idle",
+            "determinate": False,
+            "percent": -1.0,
+            "elapsed_s": 0.0,
         }
         self._record_log("info", "Модель выгружена из памяти после простоя.")
-        self.changed.emit()
+        self.modelChanged.emit()
 
     @Slot()
     def prepareSelectedModel(self):
@@ -3127,9 +4019,9 @@ class Controller(QObject):
             model = engine.model_name if getattr(engine, "model_name", None) else size
             self._begin_engine_prepare(
                 model_label=str(model),
-                prepare_fn=lambda on_status, on_progress: engine.prepare(
+                prepare_fn=lambda on_status, on_progress, cancel: engine.prepare(
                     self._config(live_stream=True), on_status, on_progress,
-                    cancel=self._prepare_cancel,
+                    cancel=cancel,
                 ),
                 preload_vad=preload_needed,
             )
@@ -3142,7 +4034,9 @@ class Controller(QObject):
         model = config.model
         if (
             self._prepared_model == model
-            and self.engine.has_cached_model(model, config.device)
+            and self.engine.has_cached_model(
+                model, config.device, config.device_index
+            )
         ):
             if preload_needed:
                 threading.Thread(
@@ -3154,8 +4048,8 @@ class Controller(QObject):
         self._acquire_asr_vram(config)
         self._begin_engine_prepare(
             model_label=model,
-            prepare_fn=lambda on_status, on_progress: self.engine.prepare(
-                config, on_status, on_progress, cancel=self._prepare_cancel,
+            prepare_fn=lambda on_status, on_progress, cancel: self.engine.prepare(
+                config, on_status, on_progress, cancel=cancel,
             ),
             preload_vad=preload_needed,
         )
@@ -3165,46 +4059,78 @@ class Controller(QObject):
 
         if self._model_preparing:
             return
-        self._prepare_cancel = threading.Event()
+        cancel_event = threading.Event()
+        self._prepare_cancel = cancel_event
         self._model_prepare_done.clear()
         self._prepared_model = ""
         self._model_prepare_error = ""
+        self._model_prepare_model = str(model_label)
+        self._model_pending_model = ""
+        self._model_prepare_serial += 1
+        serial = self._model_prepare_serial
+        self._model_prepare_started_at = time.monotonic()
+        self._last_model_stage = ""
         self._model_preparing = True
         self._model_state = {
-            "phase": "downloading",
+            "phase": "checking",
+            "stage": "checking_model_files",
             "model": model_label,
             "message": "Проверяем кэш и готовим модель…",
+            "determinate": False,
+            "percent": -1.0,
+            "elapsed_s": 0.0,
         }
+        self._model_download = {}
         self._record_log("info", f"Подготовка модели {model_label} начата.")
-        self.changed.emit()
+        self.modelDownloadChanged.emit()
+        self.modelChanged.emit()
+
+        def is_current() -> bool:
+            return (
+                self._model_prepare_serial == serial
+                and self._prepare_cancel is cancel_event
+            )
+
+        def finish(device: str, error: str = "") -> None:
+            if is_current():
+                self.modelFinished.emit(model_label, device, error)
 
         def prepare():
             try:
                 if preload_vad:
+                    if is_current():
+                        self.modelPrepareStatusArrived.emit(model_label, "preparing_vad")
                     preload_voice_activity()
-                self.modelProgressArrived.emit(
-                    model_label, "Загружаем или проверяем файлы модели…"
-                )
-                if self._prepare_cancel.is_set():
-                    self.modelFinished.emit(model_label, "", "Подготовка отменена")
+                if is_current():
+                    self.modelProgressArrived.emit(
+                        model_label, "Проверяем кэш и загружаем файлы модели…"
+                    )
+                if cancel_event.is_set():
+                    finish("", "Подготовка отменена")
                     return
 
                 def progress(info):
-                    self.modelDownloadProgress.emit(model_label, info)
+                    if is_current():
+                        self.modelDownloadProgress.emit(model_label, info)
 
                 device = prepare_fn(
-                    lambda status: self.statusArrived.emit(status),
+                    lambda status: (
+                        self.modelPrepareStatusArrived.emit(model_label, status)
+                        if is_current()
+                        else None
+                    ),
                     progress,
+                    cancel_event,
                 )
-                if self._prepare_cancel.is_set():
-                    self.modelFinished.emit(model_label, "", "Подготовка отменена")
+                if cancel_event.is_set():
+                    finish("", "Подготовка отменена")
                     return
             except DownloadCancelled:
-                self.modelFinished.emit(model_label, "", "Подготовка отменена")
+                finish("", "Подготовка отменена")
             except Exception as exc:
-                self.modelFinished.emit(model_label, "", str(exc))
+                finish("", str(exc))
             else:
-                self.modelFinished.emit(model_label, device, "")
+                finish(device, "")
 
         threading.Thread(target=prepare, name="dotaudio-model-prepare", daemon=True).start()
 
@@ -3218,8 +4144,8 @@ class Controller(QObject):
                 return
             self._begin_engine_prepare(
                 model_label=getattr(engine, "model_name", "vosk") or "vosk",
-                prepare_fn=lambda on_status, on_progress: engine.prepare(
-                    config, on_status, on_progress
+                prepare_fn=lambda on_status, on_progress, cancel: engine.prepare(
+                    config, on_status, on_progress, cancel=cancel
                 ),
                 preload_vad=False,
             )
@@ -3228,13 +4154,15 @@ class Controller(QObject):
             return
         if self._model_preparing:
             return
-        if self.engine.has_cached_model(config.model, config.device):
+        if self.engine.has_cached_model(
+            config.model, config.device, config.device_index
+        ):
             self._prepared_model = config.model
             return
         self._begin_engine_prepare(
             model_label=config.model,
-            prepare_fn=lambda on_status, on_progress: self.engine.prepare(
-                config, on_status, on_progress
+            prepare_fn=lambda on_status, on_progress, cancel: self.engine.prepare(
+                config, on_status, on_progress, cancel=cancel
             ),
             preload_vad=False,
         )
@@ -3244,14 +4172,22 @@ class Controller(QObject):
         if not self._model_preparing:
             return
         self._prepare_cancel.set()
+        self._model_pending_model = ""
         self._model_download = {}
         self._model_state = {
-            "phase": "idle",
+            "phase": "cancelling",
+            "stage": "cancelling",
             "model": self._settings["model"],
             "message": "Отменяем подготовку модели…",
+            "determinate": False,
+            "percent": -1.0,
+            "elapsed_s": round(
+                max(0.0, time.monotonic() - self._model_prepare_started_at), 1
+            ),
         }
         self._record_log("warning", "Подготовка модели отменена.")
-        self.changed.emit()
+        self.modelDownloadChanged.emit()
+        self.modelChanged.emit()
 
     @Slot()
     def hotkeyRecord(self):
@@ -3462,6 +4398,16 @@ class Controller(QObject):
                 lambda error, cancelled, sid=sid: self.jobFinished.emit(sid, error, cancelled),
                 on_partial=_emit_partial if mode in ("live", "dictation") else None,
                 catch_up=(mode in ("live", "monitor")),
+                preview_window_seconds=(
+                    float(self._settings.get("live_preview_window_seconds") or 1.8)
+                    if mode == "live"
+                    else None
+                ),
+                preview_interval_seconds=(
+                    float(self._settings.get("live_preview_interval_seconds") or 0.22)
+                    if mode == "live"
+                    else None
+                ),
                 draft_engine=(
                     self._live_draft_engine(config)
                     if mode == "live" and not use_vosk
@@ -5310,11 +6256,14 @@ class Controller(QObject):
         self._trans_cancel.clear()
         model = str(self._settings.get("model") or "small")
         device = str(self._settings.get("device") or "auto")
+        self._trans_started_at = time.monotonic()
         state = self._trans_state
         state.update({"phase": "working", "stage": "asr", "error": "", "status": "",
                       "trace": [], "segments": [],
                       "speakers": [], "diarization": False, "engine": "", "engineNote": "",
-                      "sessionId": "", "progress": -1.0})
+                      "sessionId": "", "progress": -1.0, "statusCode": "",
+                      "component": "model", "requestedDevice": device,
+                      "actualDevice": "", "elapsed": 0.0})
         self._trans_result_session_id = ""
         self._record_log("info", f"Транскрибация (локально): {Path(path).name}")
         self.transcribeChanged.emit()
@@ -5378,15 +6327,34 @@ class Controller(QObject):
 
         if isinstance(payload, dict):
             self._trans_state.update(payload)
+            if self._trans_state.get("phase") == "working":
+                self._trans_state["elapsed"] = max(
+                    0.0,
+                    time.monotonic()
+                    - float(getattr(self, "_trans_started_at", 0.0) or 0.0),
+                )
+            stage = str(payload.get("stage") or "")
+            if stage:
+                self._trans_state["component"] = "voices" if stage == "voices" else "asr"
+            if payload.get("actualDevice"):
+                self._trans_state["actualDevice"] = str(payload["actualDevice"])
             if payload.get("phase") == "done":
                 model = str(self._settings.get("model") or "small")
                 self._adopt_runtime_device(self.engine.last_device(model))
+                self._trans_state["elapsed"] = max(
+                    0.0,
+                    time.monotonic()
+                    - float(getattr(self, "_trans_started_at", 0.0) or 0.0),
+                )
         self.transcribeChanged.emit()
 
     def _trans_stage(self, stage: str) -> None:
         """Показать, чем занят проход: словами или голосами."""
 
-        payload: dict = {"stage": stage}
+        payload: dict = {
+            "stage": stage,
+            "component": "voices" if stage == "voices" else "asr",
+        }
         # ASR закончен, голоса ещё без доли: оставляем indeterminate.
         if stage == "voices":
             payload["progress"] = -1.0
@@ -5460,7 +6428,8 @@ class Controller(QObject):
         collected: list[dict] = []
         audio = None
         diarize = str(self._settings.get("diarize_engine") or "off")
-        if diarize != "off":
+        needs_clean_audio = bool(self._settings.get("noise_reduction"))
+        if diarize != "off" or needs_clean_audio:
             try:
                 from dotaudio.speaker_id import decode_audio
 
@@ -5477,6 +6446,23 @@ class Controller(QObject):
                     )
             except Exception:  # noqa: BLE001
                 audio = None
+        if audio is not None and needs_clean_audio:
+            try:
+                audio = preprocess_audio(
+                    audio,
+                    PreprocessConfig(
+                        enabled=True,
+                        reduction_strength=float(
+                            self._settings.get("noise_reduction_strength") or 0.75
+                        ),
+                        highpass_hz=float(
+                            self._settings.get("noise_highpass_hz") or 0.0
+                        ),
+                    ),
+                )
+                self.transcribeStatus.emit("Аудио очищено от стационарного шума.")
+            except Exception as exc:  # noqa: BLE001
+                self._record_log("warning", f"Шумоподавление отключено для файла: {exc}")
         source = audio if audio is not None else path
         gate = TickGate() if long_session else None
 
@@ -5537,7 +6523,12 @@ class Controller(QObject):
             )
         finally:
             stop_beat.set()
-        if needs_post_translate(self._settings.get("speech_mode")):
+        # A registered pair is an explicit user action and applies to file
+        # transcription as well as Live callbacks.  Previously only the
+        # built-in en_ru mode reached this post-pass, so an imported zh→ru
+        # model appeared selectable but silently left file text untranslated.
+        descriptor = getattr(self, "_translation_descriptor", lambda: None)()
+        if needs_post_translate(self._settings.get("speech_mode")) or descriptor is not None:
             results = [self._translate_segment(item) for item in results]
         collected = [item for item in collected if item["text"]] or results
         if self._trans_cancel.is_set():
@@ -5557,7 +6548,44 @@ class Controller(QObject):
                 "duration": duration,
                 "stage": "asr",
             })
-        return self._identify_voices(path, collected, audio=audio)
+        # Whisper can silently settle on CPU after a CUDA load/decode error.
+        # NeMo is a separate process, so passing the saved preference here
+        # would make it try the same broken GPU again. Use the actual device
+        # that handled ASR as the initial diarization hint.
+        runtime_device = str(config.device or "auto")
+        last_device = getattr(self.engine, "last_device", None)
+        if callable(last_device):
+            try:
+                runtime_device = str(last_device(config.model) or runtime_device)
+            except Exception:  # noqa: BLE001
+                pass
+        self.transcribeTick.emit({
+            "component": "asr",
+            "actualDevice": runtime_device,
+        })
+        if diarize == "nemo" and runtime_device.casefold() == "cuda":
+            # The Whisper instance otherwise remains resident in VRAM while
+            # the NeMo child process loads Sortformer. Releasing only the
+            # in-process object avoids an avoidable CUDA OOM; model files stay
+            # cached on disk and will be reused on the next transcription.
+            release = getattr(self.engine, "release_cached_model", None)
+            if callable(release):
+                try:
+                    if release():
+                        self.transcribeStatus.emit(
+                            "Освобождаем видеопамять перед определением голосов…"
+                        )
+                except Exception as exc:  # noqa: BLE001
+                    self._record_log(
+                        "warning",
+                        f"Не удалось освободить видеопамять перед NeMo: {exc}",
+                    )
+        return self._identify_voices(
+            path,
+            collected,
+            audio=audio,
+            device=runtime_device,
+        )
 
     def _transcribe_local(self, path: str) -> str:
         media = Path(path)
@@ -5694,6 +6722,7 @@ class Controller(QObject):
         path: str,
         segments: list[dict],
         audio=None,
+        device: str | None = None,
     ) -> tuple[list[dict], str, str]:
         """Определить говорящих выбранным движком.
 
@@ -5707,11 +6736,17 @@ class Controller(QObject):
             return self._label_speakers(segments), "", ""
         self._trans_stage("voices")
         try:
-            rows, note = (
-                self._voices_nemo(path, segments, audio=audio)
-                if engine == "nemo"
-                else self._voices_ecapa(path, segments, audio=audio)
-            )
+            if engine == "nemo":
+                # Keep the call without an extra keyword for older/plugin
+                # test doubles; the real implementation accepts the hint.
+                if device:
+                    rows, note = self._voices_nemo(
+                        path, segments, audio=audio, device=device
+                    )
+                else:
+                    rows, note = self._voices_nemo(path, segments, audio=audio)
+            else:
+                rows, note = self._voices_ecapa(path, segments, audio=audio)
         except Exception as exc:  # noqa: BLE001
             if self._trans_cancel.is_set():
                 return self._label_speakers(segments), "", ""
@@ -5722,7 +6757,13 @@ class Controller(QObject):
         self.transcribeStatus.emit("Готово: текст и говорящие.")
         return self._label_speakers(rows), engine, note
 
-    def _voices_nemo(self, path: str, segments: list[dict], audio=None) -> tuple[list[dict], str]:
+    def _voices_nemo(
+        self,
+        path: str,
+        segments: list[dict],
+        audio=None,
+        device: str | None = None,
+    ) -> tuple[list[dict], str]:
         """Разметка дорожки моделью NVIDIA Sortformer через нативный рантайм."""
 
         from dotaudio.nemo_diarize import MAX_SPEAKERS, diarize_audio
@@ -5733,7 +6774,7 @@ class Controller(QObject):
         # процессор, диаризация не должна втихую занимать видеокарту.
         turns = diarize_audio(
             samples,
-            device=str(self._settings.get("device") or "auto"),
+            device=str(device or self._settings.get("device") or "auto"),
             cancel=self._trans_cancel,
             on_status=self.transcribeStatus.emit,
             on_chunk=self._on_voice_chunk,
@@ -5855,6 +6896,23 @@ class Controller(QObject):
         hw = dict(self._hardware or {})
         push(check_python())
         push(check_hardware(hw))
+        validation = hardware_validation(model, hw, device=device)
+        validation_state = str(validation.get("state") or "unknown")
+        validation_ok = validation_state in {"ready", "fallback"}
+        validation_reason = str(validation.get("reason") or "План запуска не подтверждён.")
+        validation_recommendations = validation.get("recommendations") or []
+        if validation_recommendations:
+            validation_reason += " " + " ".join(str(item) for item in validation_recommendations[:2])
+        validation_fix = ""
+        if validation_state in {"insufficient", "unavailable"}:
+            validation_fix = "cpu" if validation.get("device") == "cuda" else "smaller_model"
+        push({
+            "id": "model_hardware",
+            "ok": validation_ok,
+            "label": "Память и устройство модели",
+            "detail": f"{validation_state}: {validation_reason}",
+            "fix": validation_fix,
+        })
         push(check_ctranslate2())
         push({"id": "device", "ok": True, "label": "Устройство ASR",
               "detail": f"настройка {device} · {hw.get('compute_label') or hw.get('computeHint') or 'нет сводки'}",
@@ -5892,7 +6950,18 @@ class Controller(QObject):
             "fixLabel": summary["fixLabel"],
             "fixes": summary["fixes"],
             "ok": summary["ok"],
-            "report": format_doctor_report(checks, summary["message"], extra=extra),
+            "report": export_diagnostic_report(
+                {
+                    "phase": phase,
+                    "message": summary["message"],
+                    "checks": checks,
+                    "canFix": summary["canFix"],
+                    "fixLabel": summary["fixLabel"],
+                    "fixes": summary["fixes"],
+                    "extra": extra,
+                },
+                format="text",
+            ),
         })
 
     @Slot()
@@ -5917,8 +6986,7 @@ class Controller(QObject):
 
     @Slot()
     def copyDoctorReport(self):
-        text = str(self._doctor.get("report") or format_doctor_report(
-            self._doctor.get("checks") or [], self._doctor.get("message") or ""))
+        text = export_diagnostic_report(self._doctor, format="text")
         QApplication.clipboard().setText(text)
         self._notice = "Отчёт анализа скопирован."
         self.changed.emit()

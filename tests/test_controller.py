@@ -1,4 +1,5 @@
 import time
+from threading import Event
 
 from dotaudio.capture import next_live_source
 from dotaudio.controller import (
@@ -9,9 +10,11 @@ from dotaudio.controller import (
     QUIT_HOTKEY_OPTIONS,
     STATUS_LABELS,
     Controller,
+    hardware_validation,
     hotkey_id,
     live_draft_model_for,
     parse_hotkey,
+    scale_gpu_setup_progress,
     sensitivity_label,
 )
 from dotaudio.engine import Engine
@@ -106,6 +109,63 @@ def test_engine_statuses_have_russian_labels() -> None:
     assert STATUS_LABELS["dictation_refine_1"].startswith("Уточняем")
     assert STATUS_LABELS["dictation_refine_2"].startswith("Уточняем")
     assert STATUS_LABELS["live_process"].startswith("Обрабатываем")
+
+
+def test_model_switch_queues_latest_target_after_old_prepare_finishes(monkeypatch) -> None:
+    controller = Controller.__new__(Controller)
+    controller._model_preparing = True
+    controller._model_prepare_model = "small"
+    controller._model_pending_model = "large-v3"
+    controller._model_prepare_done = Event()
+    controller._prepare_cancel = Event()
+    controller._prepare_cancel.set()
+    controller._model_download = {"model": "small", "phase": "download"}
+    controller._prepared_model = "small"
+    controller._model_prepare_error = ""
+    controller._model_prepare_started_at = time.monotonic() - 2
+    controller._model_state = {"model": "large-v3"}
+    controller._settings = {"model": "large-v3"}
+    controller.modelDownloadChanged = _Signal()
+    controller.modelChanged = _Signal()
+    controller.statusChanged = _Signal()
+    controller._record_log = lambda *_args: None
+    controller._refresh_model_library_async = lambda: None
+    restarted: list[str] = []
+    controller.prepareSelectedModel = lambda: restarted.append("large-v3")
+
+    monkeypatch.setattr(
+        "dotaudio.controller.QTimer.singleShot",
+        lambda _delay, callback: callback(),
+    )
+
+    Controller._on_model_finished(controller, "small", "cpu", "Подготовка отменена")
+
+    assert controller._model_preparing is False
+    assert controller._model_prepare_model == ""
+    assert controller._model_pending_model == "large-v3"
+    assert controller._model_state["phase"] == "queued"
+    assert controller._model_state["model"] == "large-v3"
+    assert restarted == ["large-v3"]
+
+
+def test_superseded_model_status_does_not_overwrite_new_target() -> None:
+    controller = Controller.__new__(Controller)
+    controller._model_preparing = True
+    controller._model_prepare_model = "small"
+    controller._model_pending_model = "large-v3"
+    controller._prepare_cancel = Event()
+    controller._model_state = {
+        "phase": "queued",
+        "model": "large-v3",
+        "message": "Переключаемся…",
+    }
+    controller.modelChanged = _Counting()
+
+    Controller._on_model_prepare_status(controller, "small", "allocating_model")
+
+    assert controller._model_state["model"] == "large-v3"
+    assert controller._model_state["phase"] == "queued"
+    assert controller.modelChanged.count == 0
 
 
 def test_dictation_defaults_enable_auto_paste() -> None:
@@ -279,6 +339,67 @@ def test_model_fit_compares_memory_with_the_real_machine() -> None:
     assert recommended_model({"threads": 0, "ram_gb": None, "cuda_devices": 0}) == "tiny"
     assert recommended_model({"threads": 8, "ram_gb": 32.0, "cuda_devices": 1, "gpuVramGb": 8}) == "medium"
     assert model_fit("small", {"threads": 4, "ram_gb": 16.0, "cuda_devices": 0})["state"] == "slow"
+
+
+def test_hardware_validation_adapter_reports_ready_cpu_plan() -> None:
+    result = hardware_validation(
+        "small",
+        {"cuda_devices": 0, "ram_available_gb": 16.0},
+        device="cpu",
+    )
+    assert result["state"] == "ready"
+    assert result["device"] == "cpu"
+    assert result["can_run"] is True
+
+
+def test_hardware_validation_adapter_reports_cuda_to_cpu_fallback() -> None:
+    result = hardware_validation(
+        "small",
+        {
+            "cuda_devices": 1,
+            "nvidiaPresent": True,
+            "ram_available_gb": 16.0,
+            "cudaVramFreeGb": 0.25,
+        },
+        device="cuda",
+    )
+    assert result["state"] == "fallback"
+    assert result["device"] == "cpu"
+    assert result["fallback_device"] == "cpu"
+
+
+def test_hardware_validation_adapter_does_not_guess_custom_model() -> None:
+    result = hardware_validation(
+        "my-private-whisper",
+        {"cuda_devices": 1, "nvidiaPresent": True},
+        device="auto",
+    )
+    assert result["state"] == "unknown"
+    assert result["model_known"] is False
+    assert result["can_run"] is False
+
+
+def test_gpu_progress_scaler_maps_measured_runtime_percent() -> None:
+    assert scale_gpu_setup_progress({"percent": 50}, span=55) == 27.5
+
+
+def test_gpu_progress_scaler_keeps_missing_percent_indeterminate() -> None:
+    assert scale_gpu_setup_progress({"message": "Загружаем модель"}) == -1.0
+
+
+def test_gpu_progress_scaler_rejects_zero_total_for_model_loading() -> None:
+    assert scale_gpu_setup_progress(
+        {"percent": 0, "total_mb": 0},
+        start=55,
+        span=45,
+        require_total=True,
+    ) == -1.0
+    assert scale_gpu_setup_progress(
+        {"percent": 0, "total_mb": 100},
+        start=55,
+        span=45,
+        require_total=True,
+    ) == 55.0
 
 
 def test_show_gpu_hint_for_nvidia_until_dismissed() -> None:
@@ -539,6 +660,24 @@ def test_live_config_asks_for_a_draft_model_outside_dictation() -> None:
     assert dictation.live_draft_model == ""
 
 
+def test_model_prompt_is_bounded_and_combined_with_dictionary() -> None:
+    controller = Controller.__new__(Controller)
+    controller._jobs = {}
+    controller._settings = {
+        key: DEFAULTS[key]
+        for key in (
+            "model", "device", "language", "task", "backend", "server_url",
+            "profile", "model_prompt",
+        )
+    }
+    controller._settings["dictionary"] = [{"term": "DotAudio", "misheard": ""}]
+    controller._settings["model_prompt"] = "  названия   компаний  "
+
+    config = Controller._config(controller)
+
+    assert config.initial_prompt == "названия компаний; DotAudio"
+
+
 def test_sensitivity_label_and_toggle_round_trip() -> None:
     # Настоящий класс без __init__: методу toggle нужен self.setSetting.
     controller = Controller.__new__(Controller)
@@ -581,6 +720,11 @@ def test_speech_mode_sets_language_task_and_config() -> None:
     assert DEFAULTS["speech_mode"] == "ru"
     Controller.setSetting(controller, "speech_mode", "en")
     assert controller._settings["language"] == "en"
+    assert controller._settings["task"] == "transcribe"
+
+    Controller.cycleSpeechMode(controller)
+    assert controller._settings["speech_mode"] == "multilingual"
+    assert controller._settings["language"] == "auto"
     assert controller._settings["task"] == "transcribe"
 
     Controller.cycleSpeechMode(controller)

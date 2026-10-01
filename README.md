@@ -4,8 +4,10 @@
   <img src="https://img.shields.io/badge/Python-3.12--3.13-3776AB?style=flat" alt="Python 3.12-3.13" />
   <img src="https://img.shields.io/badge/Platform-Windows_|_Linux_|_macOS-555?style=flat" alt="Windows Linux macOS" />
   <img src="https://img.shields.io/badge/Category-Desktop_ASR-555?style=flat" alt="Desktop ASR" />
-  <!-- loc:start --><img src="https://img.shields.io/badge/lines_of_code-5657-lightgrey?style=flat" alt="5657 lines of code" /><!-- loc:end -->
+  <!-- loc:start --><img src="https://img.shields.io/badge/lines_of_code-49638-lightgrey?style=flat" alt="49638 lines of code" /><!-- loc:end -->
 </p>
+
+<img src="docs/cover.svg" width="720" alt="DotAudio: речь и субтитры" />
 
 <!-- audit:start -->
 <p>
@@ -14,11 +16,11 @@
 </p>
 <!-- audit:end -->
 
-<img src="docs/cover.svg" width="720" alt="DotAudio: речь и субтитры" />
-
-Desktop-приложение к статье о Whisper. Оно распознаёт русскую речь локально
+Desktop-приложение к статье о Whisper. Оно распознаёт речь локально
 через faster-whisper, показывает живые субтитры, помогает с диктовкой и
 превращает аудио или видео в редактируемую расшифровку и караоке-субтитры.
+Язык распознавания, устройство и модель выбираются явно; для перевода
+используются локальные модели CTranslate2.
 Первая и наиболее полная платформа - Windows; Ubuntu и macOS поддерживаются
 установщиком и ядром (микрофон, медиа, история, мастер загрузок).
 
@@ -137,7 +139,9 @@ python3.12 -m venv .venv
 - Live-субтитры - главный режим: отдельное always-on-top окно, предварительный
   текст по короткому окну текущей фразы и финализация в истории. Если модель
   отстаёт, неначатая фраза вытесняется новой, сессия не останавливается.
-  Русский язык выбран по умолчанию; Whisper Translate даёт английские субтитры.
+  Язык распознавания выбирается явно или определяется Whisper автоматически;
+  режим `EN → RU` использует локальную OPUS-MT-модель, а пользовательские
+  пары перевода подключаются из проверенных каталогов CTranslate2.
 - Живой текст растёт словами: подтверждённый префикс остаётся на месте,
   уточняемый хвост приглушён и тоньше, перенос строки и сдвиг слов
   анимируются, предыдущая фраза уходит в строку истории. Одна и та же сцена
@@ -146,6 +150,8 @@ python3.12 -m venv .venv
   сохранённое целевое окно (Windows) и сохранением исходной расшифровки в историю.
 - Локальный словарь терминов, исправлений и voice snippets для финального
   текста диктовки без передачи правил на сервер.
+- Ограниченная подсказка Whisper, настраиваемое короткое Live-окно,
+  стационарное шумоподавление и high-pass без изменения исходной записи.
 - Выбор и проверка устройств ввода и вывода, визуальный уровень сигнала.
 - Медиа-режим: аудио или видео, сегменты с таймкодами, ручное редактирование,
   undo/redo и сохранение в TXT, строку `00:16 - 00:20 [Диктор 2] текст`,
@@ -168,7 +174,7 @@ python3.12 -m venv .venv
   с backoff.
 - Локальная SQLite-история с миграциями и восстановлением прерванных сессий,
   журнал работы, модели `tiny`, `base`, `small`,
-  `medium` и `large-v3`, профили скорости и качества.
+  `medium`, `large-v3` и `turbo`, профили скорости и качества.
 - Ассистент по записям на локальной языковой модели: выбор записи слева, чат
   справа, готовые действия «изложение», «главные мысли», «задачи», «темы» и
   свободный разговор без записи. Часовой разговор не помещается в контекст
@@ -178,7 +184,25 @@ python3.12 -m venv .venv
 - Подбор языковой модели по измеренному железу: число потоков, объём ОЗУ,
   видеокарта и её память. Каталог показывает, что поместится целиком в
   видеопамять, а что будет считаться на процессоре. Видеокарты перечисляются по
-  вендору - NVIDIA, AMD, Intel, - а не по одному признаку «есть ли CUDA».
+  вендору - NVIDIA, AMD, Intel, - а не по одному признаку «есть ли CUDA»; на
+  системах с несколькими NVIDIA можно выбрать конкретный CUDA-индекс.
+- Предварительная оценка RAM/VRAM перед загрузкой Whisper, автоматический выбор
+  безопасного compute type и явный fallback на CPU или другой доступный GPU.
+  Проверка файлов, выделение памяти и готовность разделены статусами; пока
+  модель инициализируется, UI показывает неопределённый прогресс, а не
+  зависание на условных 55 %.
+- Аппаратная validation-проверка без запуска inference: состояния `ready`,
+  `fallback`, `insufficient`, `unknown` и `unavailable` попадают в «Диагностику».
+  Отчёт можно скопировать в bounded text/JSON-формате без секретов, traceback и
+  абсолютных путей.
+- Перевод остаётся явным действием: штатный EN → RU работает локально, а свои
+  пары, например zh → ru, импортируются из проверенного каталога CTranslate2
+  и применяются к Live и файловой расшифровке.
+- Опциональная обработка аудио: стационарное шумоподавление, high-pass и
+  настраиваемое короткое окно Live. Все тяжёлые операции выполняются вне GUI.
+- При транскрибации с голосами Whisper и NeMo работают в согласованном
+  runtime-device; перед diarization освобождается кеш ASR, а при ошибке GPU
+  выполняется CPU fallback с сохранением обычной расшифровки.
 
 ## Компоненты
 
@@ -187,11 +211,15 @@ src/dotaudio/
   app.py, controller.py, desktop.py   # запуск, связка QML и системное окно
   capture.py -> pipeline.py -> engine.py
                                       # захват, очередь и faster-whisper
+  audio_preprocess.py                 # опциональное шумоподавление и high-pass
   storage.py, transcripts.py          # SQLite, миграции и экспорт расшифровок
   karaoke.py                          # word timestamps, ASS и MP4
   speaker_id.py, nemo_diarize.py      # голоса: разметка дорожки и разбор фраз
-  hardware.py, cuda_runtime.py        # опрос устройства и сборки ускорения
-  modelhub.py, tools_ffmpeg.py        # модели и портативный FFmpeg
+  hardware.py, cuda_runtime.py        # опрос, RAM/VRAM validation и ускорение
+  adapt.py, modelhub.py                # preflight памяти и модели с докачкой
+  model_registry.py, translate.py      # локальные модели перевода и пары языков
+  diag.py, setup_controller.py         # диагностика, отчёт и мастер подготовки
+  watch_folder.py, tools_ffmpeg.py    # стабильный watcher и портативный FFmpeg
   updater.py, process_priority.py     # git-обновления и приоритет (Windows)
   llm.py, assistant.py                # каталог языковых моделей и разбор записи
   assistant_controller.py             # мост ассистента: воркеры и сигналы
@@ -209,19 +237,16 @@ tests/
 docs/
 ```
 
-Распознавание и запись выполняются вне GUI-потока. Черновой Live-текст хранится
-только в памяти, а SQLite получает подтверждённые сегменты. В live-режиме не
-запрашиваются word timestamps, чтобы уменьшить задержку. В медиа-режиме они
-сохраняются для караоке и точной правки таймкодов.
-
 ## Команды
 
 Windows:
 
 ```powershell
-$env:PYTHONPATH = "src"
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -e ".[dev,server]"
+.\.venv\Scripts\dotaudio.exe
 .\.venv\Scripts\python.exe -m pytest -q
-.\.venv\Scripts\ruff.exe check src tests
+.\.venv\Scripts\python.exe -m ruff check src tests
 $env:QT_QPA_PLATFORM = "offscreen"
 .\.venv\Scripts\python.exe -m dotaudio --smoke-test --data-dir .local-check
 ```
@@ -229,18 +254,26 @@ $env:QT_QPA_PLATFORM = "offscreen"
 Linux / macOS:
 
 ```bash
-PYTHONPATH=src .venv/bin/python -m pytest -q
-.venv/bin/ruff check src tests
+python3.12 -m venv .venv
+.venv/bin/python -m pip install -e '.[dev,server]'
+.venv/bin/dotaudio
+.venv/bin/python -m pytest -q
+.venv/bin/python -m ruff check src tests
 QT_QPA_PLATFORM=offscreen .venv/bin/python -m dotaudio --smoke-test --data-dir .local-check
 ```
 
-Последняя проверка на машине разработки (Windows): связанные с портом тесты
-зелёные; полный прогон около 505 passed / 11 skipped при известных падениях
-четырёх тестов `test_engine.py` из-за поля `confidence`. `ruff check src tests`
-без ошибок. Реальные микрофон, системный звук, GPU и FFmpeg зависят от
-конкретного компьютера и проверяются на нём вручную. Ubuntu и macOS в этой
-сессии не прогонялись end-to-end - установщик и ветки кода добавлены, ручной
-чеклист на целевых машинах ещё впереди.
+Последняя проверка на машине разработки (Windows): `604 passed, 11 skipped`.
+`ruff check src tests` и QML smoke-test проходят. Три предупреждения относятся к
+FastAPI/Starlette TestClient и невозможности pytest записать `.pytest_cache` в
+управляемом окружении. Реальные
+микрофон, системный звук, GPU и FFmpeg зависят от конкретного компьютера и
+проверяются на нём вручную. Ubuntu и macOS в этой сессии не прогонялись
+end-to-end - установщик и ветки кода добавлены, ручной чеклист на целевых
+машинах ещё впереди.
+
+LoC-бейдж пересчитан fallback-методом: непустые строки без однострочных
+комментариев в `src/`, `tests/` и `deploy/`; пакет `code-counter-ntwusr` в
+изолированном окружении недоступен.
 
 ## Стек
 
@@ -256,6 +289,7 @@ QT_QPA_PLATFORM=offscreen .venv/bin/python -m dotaudio --smoke-test --data-dir .
 
 ## Документы
 
+- [План закрытия обратной связи](docs/FEEDBACK_PLAN.md)
 - [Описание продукта](docs/PRODUCT.md)
 - [Архитектура](docs/ARCHITECTURE.md)
 - [Исследование решений](docs/RESEARCH.md)
@@ -271,6 +305,12 @@ QT_QPA_PLATFORM=offscreen .venv/bin/python -m dotaudio --smoke-test --data-dir .
   -> engine.py, faster-whisper / CTranslate2
   -> controller.py, Qt signals
   -> CaptionOverlay.qml / LiveTheater.qml / SQLite history
+
+hardware.py + adapt.py + modelhub.py
+  -> hardware validation (RAM/VRAM/CUDA, без inference)
+  -> engine preflight для выбранного CUDA-индекса -> model cache
+  -> фактическое runtime-устройство и CPU fallback
+  -> Doctor -> bounded text/JSON report без секретов и абсолютных путей
 ```
 
 ```text
@@ -283,6 +323,8 @@ QT_QPA_PLATFORM=offscreen .venv/bin/python -m dotaudio --smoke-test --data-dir .
 ```
 
 - QML не запускает inference и не обращается к SQLite.
+- Аппаратная validation не делает повторный probe и не считает неизвестную
+  телеметрию успешным запуском.
 - Свойства контроллеров не трогают диск и сеть: интерфейс читает их на каждой
   перерисовке, поэтому готовность модели считается в воркере.
 - Модель готовится до старта захвата Live, тяжёлая работа не выполняется в GUI-потоке.
