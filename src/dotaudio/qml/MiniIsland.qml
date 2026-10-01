@@ -80,7 +80,7 @@ Rectangle {
 
     readonly property bool livePage: bridge.page === "live"
     readonly property bool liveMode: Boolean(bridge.liveActive)
-    readonly property bool dictationMode: bridge.page === "dictation" && !liveMode
+    readonly property bool dictationMode: (bridge.captureMode === "dictation" || bridge.page === "dictation") && !liveMode
     // Пока новая речь не началась, остров держит последнее законченное
     // предложение: истории на нём нет, а пустая строка сразу после фразы
     // читалась бы как потеря текста.
@@ -88,8 +88,8 @@ Rectangle {
         if (liveMode)
             return bridge.displayCaption.length ? bridge.confirmedCaption : bridge.settledCaption
         if (root.phase === "result")
-            return bridge.lastTranscript.length ? bridge.lastTranscript : bridge.text
-        return bridge.text.length ? bridge.text : bridge.caption
+            return bridge.lastTranscript.length ? bridge.lastTranscript : bridge.tailText
+        return bridge.tailText.length ? bridge.tailText : bridge.caption
     }
     readonly property string capPending: liveMode
         ? bridge.partialCaption
@@ -516,6 +516,7 @@ Rectangle {
         background: Item {
             Rectangle {
                 id: levelRing
+                property real levelSample: 0
                 anchors.centerIn: parent
                 width: rec.width
                 height: rec.height
@@ -524,16 +525,13 @@ Rectangle {
                 border.width: 1
                 border.color: Theme.recRing
                 visible: bridge.recording
-                opacity: 0.25 + 0.5 * Theme.levelShape(bridge.level)
-                scale: 1 + 0.3 * Theme.levelShape(bridge.level)
-                Behavior on scale {
-                    NumberAnimation {
-                        duration: Theme.fastMs
-                        easing.type: Easing.OutQuad
-                    }
-                }
-                Behavior on opacity {
-                    NumberAnimation { duration: Theme.fastMs }
+                opacity: 0.25 + 0.5 * levelSample
+                scale: 1 + 0.3 * levelSample
+                Timer {
+                    interval: 180
+                    repeat: true
+                    running: bridge.recording && levelRing.visible
+                    onTriggered: levelRing.levelSample = Theme.levelShape(bridge.level)
                 }
             }
             Rectangle {

@@ -10,10 +10,24 @@ Item {
     readonly property bool setupBusy: setupAlive && Boolean(setup.busy)
 
     Flickable {
+        id: settingsFlick
         anchors.fill: parent
         contentWidth: width
         contentHeight: settingsColumn.implicitHeight
         clip: true
+        boundsBehavior: Flickable.StopAtBounds
+        ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
+        Keys.onUpPressed: contentY = Math.max(0, contentY - 72)
+        Keys.onDownPressed: contentY = Math.min(Math.max(0, contentHeight - height), contentY + 72)
+        Keys.onPressed: function (event) {
+            if (event.key === Qt.Key_PageDown) {
+                contentY = Math.min(Math.max(0, contentHeight - height), contentY + height * 0.8)
+                event.accepted = true
+            } else if (event.key === Qt.Key_PageUp) {
+                contentY = Math.max(0, contentY - height * 0.8)
+                event.accepted = true
+            }
+        }
         ColumnLayout {
             id: settingsColumn
             width: parent.width
@@ -354,12 +368,12 @@ Item {
                     Label { text: "Язык и перевод"; color: Theme.text; font.pixelSize: Theme.fsTitle; font.weight: Font.DemiBold }
                     Text {
                         Layout.fillWidth: true
-                        text: "Один режим для Live, диктовки и транскрибации. EN→RU распознаёт английскую речь и переводит текст локально (модель скачивается один раз)."
+                        text: "Один режим для Live, диктовки и транскрибации. EN→RU и RU→EN распознают речь и переводят текст локально (модель скачивается один раз)."
                         color: Theme.muted
                         font.pixelSize: Theme.fsLabel
                         wrapMode: Text.Wrap
                     }
-                    RowLayout {
+                    Flow {
                         Layout.fillWidth: true
                         spacing: Theme.gapSm
                         PillButton {
@@ -379,11 +393,18 @@ Item {
                             ToolTip.visible: hovered
                             ToolTip.text: "Английская речь → русский текст, всё на этом компьютере"
                         }
-                        Item { Layout.fillWidth: true }
+                        PillButton {
+                            text: "RU → EN"
+                            primary: String(bridge.settings.speech_mode) === "ru_en"
+                            onClicked: bridge.setSetting("speech_mode", "ru_en")
+                            ToolTip.visible: hovered
+                            ToolTip.text: "Русская речь → английский текст, всё на этом компьютере"
+                        }
                     }
                     RowLayout {
                         Layout.fillWidth: true
                         visible: String(bridge.settings.speech_mode) === "en_ru"
+                                 || String(bridge.settings.speech_mode) === "ru_en"
                         spacing: Theme.gapSm
                         Text {
                             Layout.fillWidth: true

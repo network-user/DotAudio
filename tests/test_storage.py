@@ -38,11 +38,32 @@ def test_store_persists_sessions_segments_and_settings(tmp_path: Path) -> None:
         "Второй фрагмент",
     ]
     assert reopened.get_settings() == {"language": "ru", "model": "small"}
-
     listed = reopened.list_sessions("второй")
     assert listed[0]["id"] == session_id
     assert listed[0]["segment_count"] == 2
     assert listed[0]["text"] == "Первый фрагмент\nВторой фрагмент"
+
+
+def test_translated_segment_keeps_source_and_history_can_snippet(tmp_path: Path) -> None:
+    store = Store(tmp_path / "history.db")
+    session_id = store.create_session("Разговор", "dictation", "microphone", "small")
+    store.append_segments(
+        session_id,
+        [{
+            "start": 0,
+            "end": 1,
+            "text": "Hello there",
+            "source_text": "Привет",
+        }],
+    )
+    session = store.get_session(session_id)
+    assert session is not None
+    assert session["segments"][0]["text"] == "Hello there"
+    assert session["segments"][0]["source_text"] == "Привет"
+    full = store.list_sessions()[0]["text"]
+    short = store.list_sessions(snippet=True)[0]["text"]
+    assert "Hello there" in full
+    assert len(short) <= 160
 
 
 def test_segment_edits_are_scoped_and_keep_original_text(tmp_path: Path) -> None:

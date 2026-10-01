@@ -584,7 +584,9 @@ class Desktop(QObject, QAbstractNativeEventFilter):
             # UIPI silently drops synthetic input into elevated windows.
             self.last_paste_block = "elevated"
             return False
-        # Called after the shortcut modifiers are released; no Enter is ever sent.
+        # A held Ctrl/Alt/Shift/Win from the hotkey turns Ctrl+V into another
+        # chord. Release those keys first. Enter is never sent.
+        self._release_stuck_modifiers()
         inputs = (_INPUT * 4)(
             self._keyboard_input(VK_CONTROL),
             self._keyboard_input(VK_V),
@@ -642,6 +644,26 @@ class Desktop(QObject, QAbstractNativeEventFilter):
     def _keyboard_input(key: int, flags: int = 0) -> _INPUT:
         return _INPUT(type=INPUT_KEYBOARD, ki=_KEYBDINPUT(key, 0, flags, 0, 0))
 
+    def _release_stuck_modifiers(self) -> None:
+        """Key-up for modifiers still physically or logically held."""
+
+        if not self.user32:
+            return
+        held: list[int] = []
+        for vk in (VK_CONTROL, VK_MENU, VK_SHIFT, VK_LWIN, VK_RWIN):
+            try:
+                down = bool(self.user32.GetAsyncKeyState(vk) & _ASYNC_DOWN)
+            except (OSError, AttributeError):
+                down = False
+            if down:
+                held.append(vk)
+        if not held:
+            return
+        release = (_INPUT * len(held))(
+            *(self._keyboard_input(vk, KEYEVENTF_KEYUP) for vk in held)
+        )
+        self.user32.SendInput(len(release), release, ctypes.sizeof(_INPUT))
+
     def primary_button_down(self) -> bool:
         if not self.user32:
             return False
@@ -688,8 +710,15 @@ class Desktop(QObject, QAbstractNativeEventFilter):
         window = wintypes.HWND(window_id)
         style = int(get_style(window, style_index))
         desired = style | transparent if enabled else style & ~transparent
-        if desired != style:
-            set_style(window, style_index, desired)
+        if desired == style:
+            return True
+        set_style(window, style_index, desired)
+        # Without SWP_FRAMECHANGED Windows often keeps the previous hit-test.
+        frame_changed = 0x0001 | 0x0002 | 0x0004 | 0x0010 | 0x0020
+        try:
+            self.user32.SetWindowPos(window, 0, 0, 0, 0, 0, frame_changed)
+        except (OSError, AttributeError):
+            return False
         return True
 
     def close(self):

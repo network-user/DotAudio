@@ -42,6 +42,23 @@ Item {
                 line(ctx, 6.5, 8.5, 13.5, 8.5)
                 line(ctx, 6.5, 11.5, 11.5, 11.5)
                 break
+            case "monitor":
+                ctx.beginPath()
+                ctx.arc(10, 10, 2.2, 0, Math.PI * 2)
+                ctx.fill()
+                ctx.beginPath()
+                ctx.arc(10, 10, 5.2, -0.8, 0.8)
+                ctx.stroke()
+                ctx.beginPath()
+                ctx.arc(10, 10, 5.2, Math.PI - 0.8, Math.PI + 0.8)
+                ctx.stroke()
+                ctx.beginPath()
+                ctx.arc(10, 10, 8.2, -0.6, 0.6)
+                ctx.stroke()
+                ctx.beginPath()
+                ctx.arc(10, 10, 8.2, Math.PI - 0.6, Math.PI + 0.6)
+                ctx.stroke()
+                break
             case "dictation":
                 rounded(ctx, 7.5, 3.5, 5, 8, 2.5)
                 ctx.stroke()

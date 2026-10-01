@@ -18,6 +18,7 @@ Item {
     property color ink: Theme.text
     property color mutedInk: Theme.muted
     property bool showPrevious: true
+    property bool glyphOutline: false
 
     readonly property bool hasCaption: String(confirmed).length + String(pending).length > 0
     readonly property int lineStep: Math.round(pixelSize * Theme.captionLineFactor)
@@ -118,6 +119,7 @@ Item {
         ink: stage.ink
         pendingInk: stage.mutedInk
         reduceMotion: stage.reduceMotion
+        glyphOutline: stage.glyphOutline
         opacity: stage.hasCaption ? 1 : 0
         Behavior on opacity {
             enabled: !stage.reduceMotion

@@ -22,6 +22,7 @@ Item {
     property int maxLines: 2
     property int align: Text.AlignLeft
     property real lineHeightFactor: Theme.captionLineFactor
+    property bool glyphOutline: false
 
     readonly property real lineHeight: Math.round(pixelSize * lineHeightFactor)
 
@@ -92,6 +93,8 @@ Item {
         textFormat: root.splitDraft ? Text.RichText : Text.PlainText
         text: root.displayMarkup
         color: root.ink
+        style: root.glyphOutline ? Text.Outline : Text.Normal
+        styleColor: "#e6101014"
         font.family: Theme.fontFamily
         font.pixelSize: root.pixelSize
         font.weight: root.weight

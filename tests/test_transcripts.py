@@ -175,6 +175,13 @@ def test_keyword_cooldown_ignores_repeats_until_the_window_elapses() -> None:
     assert apply_keyword_cooldown(["елка", "новость"], seen, 21.0, 20.0) == ["елка", "новость"]
 
 
+def test_keyword_cooldown_is_per_channel_when_scope_is_set() -> None:
+    seen: dict[str, float] = {}
+    assert apply_keyword_cooldown(["елка"], seen, 0.0, 20.0, scope="Первый") == ["елка"]
+    assert apply_keyword_cooldown(["елка"], seen, 1.0, 20.0, scope="Первый") == []
+    assert apply_keyword_cooldown(["елка"], seen, 1.0, 20.0, scope="Второй") == ["елка"]
+
+
 def test_unknown_export_format_and_negative_timestamp_fail() -> None:
     with pytest.raises(ValueError):
         export_transcript(SEGMENTS, "docx")

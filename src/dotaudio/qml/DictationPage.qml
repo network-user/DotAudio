@@ -148,7 +148,7 @@ Item {
                         ToolTip.text: bridge.speechModeHint
                     }
                     PillButton { text: bridge.recording ? "Стоп" : bridge.busy ? "Остановить" : "Диктовать"; primary: true; onClicked: bridge.toggleRecording() }
-                    PillButton { text: "Копировать"; enabled: bridge.text.length > 0; onClicked: bridge.copyText() }
+                    PillButton { text: "Копировать"; enabled: bridge.hasText; onClicked: bridge.copyText() }
                     PillButton { text: "Вставить последний"; enabled: bridge.lastTranscript.length > 0 && !bridge.recording; onClicked: bridge.pasteLastTranscript() }
                     Waveform { bars: 18; barH: 18 }
                 }

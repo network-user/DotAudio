@@ -24,17 +24,23 @@ Item {
         anchors.fill: parent
         spacing: Theme.gapMd
         TextField {
+            id: historyQuery
             Layout.fillWidth: true
-            placeholderText: "Поиск по названию, тексту или смыслу выжимок"
+            placeholderText: "Поиск по названию, тексту или выжимкам"
             color: Theme.text
             placeholderTextColor: Theme.muted
             leftPadding: 16
             rightPadding: 16
-            onTextChanged: bridge.refreshHistory(text)
+            onTextChanged: historySearch.restart()
             background: Rectangle { radius: 14; color: Theme.surface; border.width: 1; border.color: Theme.border }
         }
+        Timer {
+            id: historySearch
+            interval: 160
+            onTriggered: bridge.refreshHistory(historyQuery.text)
+        }
         ToggleSwitch {
-            text: "Семантический поиск по выжимкам"
+            text: "Искать ещё и по выжимкам"
             checked: Boolean(bridge.settings.history_semantic)
             onToggled: bridge.setSetting("history_semantic", checked)
         }
@@ -57,7 +63,7 @@ Item {
                 Label {
                     Layout.fillWidth: true
                     horizontalAlignment: Text.AlignHCenter
-                    text: "Пока нет сессий"
+                    text: historyQuery.text.length ? "Ничего не нашлось" : "Пока нет сессий"
                     color: Theme.text
                     font.pixelSize: Theme.fsLead
                     font.weight: Font.DemiBold
@@ -66,7 +72,9 @@ Item {
                     Layout.fillWidth: true
                     horizontalAlignment: Text.AlignHCenter
                     wrapMode: Text.Wrap
-                    text: "Сессии появятся здесь после первой диктовки, Live, транскрибации или разбора файла."
+                    text: historyQuery.text.length
+                          ? "Попробуйте другие слова. Поиск идёт по названию, тексту и выжимкам, не по смыслу нейросети."
+                          : "Сессии появятся здесь после первой диктовки, Live, транскрибации или разбора файла."
                     color: Theme.muted
                     font.pixelSize: Theme.fsBody
                 }

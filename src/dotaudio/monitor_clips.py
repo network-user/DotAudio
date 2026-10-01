@@ -34,6 +34,16 @@ class PcmRing:
     def written_seconds(self) -> float:
         return self._total_samples / float(self._sample_rate)
 
+    @property
+    def capacity_seconds(self) -> float:
+        return self._capacity / float(self._sample_rate)
+
+    @property
+    def truncated(self) -> bool:
+        """True once the take is longer than the samples the ring still holds."""
+
+        return self.written_seconds > self.capacity_seconds + 1e-3
+
     def write(self, audio: np.ndarray) -> None:
         chunk = np.asarray(audio, dtype=np.float32).reshape(-1)
         if chunk.size == 0:

@@ -110,6 +110,15 @@ def _validate_segment(segment: dict[str, Any]) -> tuple[float, float, str, str, 
     return start, end, text, json.dumps(safe_words, ensure_ascii=False), speaker, confidence
 
 
+def _original_text(segment: dict[str, Any], text: str) -> str:
+    """Keep the recognised line when a later step rewrites ``text``."""
+
+    raw = segment.get("source_text")
+    if isinstance(raw, str) and raw.strip():
+        return raw.strip()
+    return text
+
+
 class Store:
     """A small SQLite store using a new, WAL-enabled connection per call."""
 
@@ -409,12 +418,16 @@ class Store:
         session_id: str,
         segments: Iterable[dict[str, Any]],
     ) -> list[int]:
-        rows = [_validate_segment(segment) for segment in segments]
+        segment_list = list(segments)
+        rows = [_validate_segment(segment) for segment in segment_list]
         if not rows:
             return []
         identifiers: list[int] = []
         with self._connect() as connection:
-            for start, end, text, words, speaker, confidence in rows:
+            for segment, (start, end, text, words, speaker, confidence) in zip(
+                segment_list, rows, strict=True
+            ):
+                original = _original_text(segment, text)
                 cursor = connection.execute(
                     """
                     INSERT INTO segments (
@@ -423,7 +436,7 @@ class Store:
                     )
                     VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                     """,
-                    (session_id, start, end, text, text, words, speaker, confidence),
+                    (session_id, start, end, text, original, words, speaker, confidence),
                 )
                 identifiers.append(int(cursor.lastrowid))
         return identifiers
@@ -440,13 +453,17 @@ class Store:
         the refined text the user receives.
         """
 
-        rows = [_validate_segment(segment) for segment in segments]
+        segment_list = list(segments)
+        rows = [_validate_segment(segment) for segment in segment_list]
         identifiers: list[int] = []
         with self._connect() as connection:
             connection.execute(
                 "DELETE FROM segments WHERE session_id = ?", (str(session_id),)
             )
-            for start, end, text, words, speaker, confidence in rows:
+            for segment, (start, end, text, words, speaker, confidence) in zip(
+                segment_list, rows, strict=True
+            ):
+                original = _original_text(segment, text)
                 cursor = connection.execute(
                     """
                     INSERT INTO segments (
@@ -455,7 +472,16 @@ class Store:
                     )
                     VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                     """,
-                    (str(session_id), start, end, text, text, words, speaker, confidence),
+                    (
+                        str(session_id),
+                        start,
+                        end,
+                        text,
+                        original,
+                        words,
+                        speaker,
+                        confidence,
+                    ),
                 )
                 identifiers.append(int(cursor.lastrowid))
         return identifiers
@@ -469,7 +495,7 @@ class Store:
                 return None
             segments = connection.execute(
                 """
-                SELECT id, start, end, text, words_json, speaker, confidence
+                SELECT id, start, end, text, original_text, words_json, speaker, confidence
                 FROM segments
                 WHERE session_id = ?
                 ORDER BY start ASC, id ASC
@@ -492,6 +518,10 @@ class Store:
                 item["confidence"] = float(item.get("confidence", -1))
             except (TypeError, ValueError):
                 item["confidence"] = -1.0
+            original = str(item.pop("original_text", "") or "").strip()
+            shown = str(item.get("text") or "").strip()
+            if original and original != shown:
+                item["source_text"] = original
             result["segments"].append(item)
         return result
 
@@ -501,10 +531,12 @@ class Store:
         *,
         limit: int | None = None,
         offset: int = 0,
+        snippet: bool = False,
     ) -> list[dict[str, Any]]:
         """Return history newest first, optionally selecting one page.
 
         Omitting ``limit`` and ``offset`` preserves the original all-history API.
+        ``snippet`` keeps a short excerpt instead of every line of the session.
         """
         if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0:
             raise ValueError("offset must be a non-negative integer")
@@ -537,6 +569,31 @@ class Store:
         elif offset:
             pagination = "LIMIT -1 OFFSET ?"
             params.append(offset)
+        if snippet:
+            text_expr = """
+                    COALESCE((
+                        SELECT SUBSTR(GROUP_CONCAT(ordered.text, ' '), 1, 160)
+                        FROM (
+                            SELECT text
+                            FROM segments
+                            WHERE session_id = s.id
+                            ORDER BY start ASC, id ASC
+                            LIMIT 6
+                        ) AS ordered
+                    ), '')
+            """
+        else:
+            text_expr = """
+                    COALESCE((
+                        SELECT GROUP_CONCAT(ordered.text, char(10))
+                        FROM (
+                            SELECT text
+                            FROM segments
+                            WHERE session_id = s.id
+                            ORDER BY start ASC, id ASC
+                        ) AS ordered
+                    ), '')
+            """
         with self._connect() as connection:
             rows = connection.execute(
                 f"""
@@ -550,15 +607,7 @@ class Store:
                     s.status,
                     COALESCE(s.audio_path, '') AS audio_path,
                     COALESCE(s.pinned, 0) AS pinned,
-                    COALESCE((
-                        SELECT GROUP_CONCAT(ordered.text, char(10))
-                        FROM (
-                            SELECT text
-                            FROM segments
-                            WHERE session_id = s.id
-                            ORDER BY start ASC, id ASC
-                        ) AS ordered
-                    ), '') AS text,
+                    {text_expr} AS text,
                     (SELECT COUNT(*) FROM segments WHERE session_id = s.id)
                         AS segment_count,
                     (SELECT COUNT(*) FROM chat_messages WHERE session_id = s.id)
@@ -579,11 +628,14 @@ class Store:
         limit: int | None = None,
         offset: int = 0,
         semantic: bool = False,
+        snippet: bool = False,
     ) -> list[dict[str, Any]]:
         """Поиск по истории; при ``semantic`` - LIKE + выжимки + эмбеддинги."""
 
         if not semantic or not str(query or "").strip():
-            return self.list_sessions(query, limit=limit, offset=offset)
+            return self.list_sessions(
+                query, limit=limit, offset=offset, snippet=snippet
+            )
 
         if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0:
             raise ValueError("offset must be a non-negative integer")
@@ -594,7 +646,7 @@ class Store:
 
         folded = _unicode_fold(str(query).strip())
         tokens = [token for token in folded.split() if token]
-        lexical_rows = self.list_sessions(query)
+        lexical_rows = self.list_sessions(query, snippet=snippet)
         by_id: dict[str, dict[str, Any]] = {
             str(row["id"]): dict(row) for row in lexical_rows
         }
@@ -652,7 +704,10 @@ class Store:
 
         missing = [sid for sid in scores if sid not in by_id]
         if missing:
-            catalog = {str(row["id"]): dict(row) for row in self.list_sessions()}
+            catalog = {
+                str(row["id"]): dict(row)
+                for row in self.list_sessions(snippet=snippet)
+            }
             for sid in missing:
                 row = catalog.get(sid)
                 if row is None:
@@ -822,12 +877,12 @@ class Store:
         segment_id: int,
         end: float,
         text: str,
+        source_text: str | None = None,
     ) -> None:
         """Grow a live phrase with the next fragment of the same sentence.
 
-        This is recognition, not a user edit: the joined text is what the
-        recogniser produced for the sentence, so ``original_text`` follows it
-        and a later edit still has the recognised sentence to fall back to.
+        This is recognition, not a user edit. ``original_text`` follows the
+        joined line unless ``source_text`` keeps the text from before translation.
         """
 
         if not isinstance(text, str):
@@ -835,6 +890,10 @@ class Store:
         end = float(end)
         if not math.isfinite(end) or end < 0:
             raise ValueError("segment timestamps must be finite")
+        if isinstance(source_text, str) and source_text.strip():
+            original = source_text.strip()
+        else:
+            original = text
         with self._connect() as connection:
             connection.execute(
                 """
@@ -842,7 +901,7 @@ class Store:
                 SET end = MAX(end, ?), text = ?, original_text = ?
                 WHERE id = ? AND session_id = ?
                 """,
-                (end, text, text, segment_id, session_id),
+                (end, text, original, segment_id, session_id),
             )
 
     def update_segment_edit(

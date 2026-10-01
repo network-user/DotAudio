@@ -21,14 +21,18 @@ from dotaudio.translate import (
 
 def test_speech_mode_cycle_and_labels():
     assert normalize_speech_mode("EN_RU") == "en_ru"
-    assert normalize_speech_mode("ru_en") == "en"
+    assert normalize_speech_mode("ru_en") == "ru_en"
     assert normalize_speech_mode("nope") == "ru"
     assert next_speech_mode("ru") == "en"
     assert next_speech_mode("en") == "en_ru"
-    assert next_speech_mode("en_ru") == "ru"
+    assert next_speech_mode("en_ru") == "ru_en"
+    assert next_speech_mode("ru_en") == "ru"
     assert speech_mode_label("en_ru") == "EN → RU"
+    assert speech_mode_label("ru_en") == "RU → EN"
     assert language_task_for("en_ru") == ("en", "transcribe")
+    assert language_task_for("ru_en") == ("ru", "transcribe")
     assert needs_post_translate("en_ru")
+    assert needs_post_translate("ru_en")
     assert not needs_post_translate("en")
 
 
@@ -61,8 +65,9 @@ def test_translator_caches_and_keeps_source_on_failure():
 
 def test_translator_rejects_non_en_ru_pair():
     engine = Translator(translate_fn=lambda text, *_: "нет")
-    assert engine.translate("Hello", "ru", "en") == "Hello"
+    assert engine.translate("Hello", "de", "fr") == "Hello"
     assert "EN→RU" in engine.last_error
+    assert engine.translate("Привет", "ru", "en") == "нет"
 
 
 def test_apply_post_translate_rewrites_text_and_drops_words():

@@ -46,7 +46,7 @@ ApplicationWindow {
     // плюс KARAOKE_PAGE_ENABLED = True в controller.py. См. docs/HANDOFF.md.
     property var pageKeys: [
         "live", "dictation", "transcript", /* "media", */ "assistant",
-        "history", "models", "settings"
+        "monitor", "history", "models", "settings"
     ]
     // Страница не переключается в тот же кадр: содержимое сначала гаснет,
     // затем новое приезжает снизу. Индекс меняет сам переход.
@@ -65,6 +65,7 @@ ApplicationWindow {
     // старт; дальше пользователь тянет края без борьбы с Binding.
     property int appW: 1220
     property int appH: 790
+    property bool geoReady: false
     property int theaterW: 760
     property int theaterH: 440
     property real theaterX: -1
@@ -89,8 +90,19 @@ ApplicationWindow {
            | (shellMode !== "app" ? Qt.FramelessWindowHint : 0)
            | (stayOnTop ? Qt.WindowStaysOnTopHint : 0)
     // В app разрешаем тянуть края; остров/сцена по-прежнему задают размер сами.
-    minimumWidth: shellMode === "app" ? 960 : 180
-    minimumHeight: shellMode === "app" ? 640 : 40
+    // На 1366×768 и при 150–200% минимум сжимается к экрану, но не ниже пола.
+    readonly property int appMinW: {
+        var available = Math.max(480, Screen.width - 40)
+        var capped = Math.min(960, Math.max(720, available))
+        return Math.round(Math.min(capped, available))
+    }
+    readonly property int appMinH: {
+        var available = Math.max(360, Screen.height - 80)
+        var capped = Math.min(640, Math.max(480, available))
+        return Math.round(Math.min(capped, available))
+    }
+    minimumWidth: shellMode === "app" ? appMinW : 180
+    minimumHeight: shellMode === "app" ? appMinH : 40
     visible: true
     // Остров: непрозрачный холст того же тона, что хром. «transparent» на
     // Windows часто даёт чёрный прямоугольник без текста, пока маска/fade
@@ -118,17 +130,19 @@ ApplicationWindow {
             return "process"
         if (bridge.liveActive)
             return "listen"
-        if (bridge.recording && (bridge.text.length || bridge.partialCaption.length || bridge.caption.length))
+        if (bridge.recording && (bridge.hasText || bridge.partialCaption.length || bridge.caption.length))
             return "caption"
         if (bridge.recording && quietHeld && bridge.inputState === "Нет входного сигнала")
             return "quiet"
         if (bridge.recording)
             return "listen"
-        if (!bridge.recording && bridge.busy && (bridge.text.length || bridge.partialCaption.length || bridge.caption.length))
+        if (!bridge.recording && bridge.busy && (bridge.hasText || bridge.partialCaption.length || bridge.caption.length))
             return "caption"
         if (!bridge.recording && bridge.busy)
             return "process"
-        if (bridge.page === "dictation" && (bridge.lastTranscript.length || bridge.caption.length || bridge.text.length) && !bridge.busy)
+        if ((bridge.captureMode === "dictation" || bridge.page === "dictation")
+                && (bridge.lastTranscript.length || bridge.caption.length || bridge.hasText)
+                && !bridge.busy)
             return "result"
         return "ready"
     }
@@ -180,6 +194,8 @@ ApplicationWindow {
             root.appW = w
         else if (root.shellMode === "theater" && w !== root.theaterW)
             root.theaterW = w
+        if (root.geoReady && root.shellMode === "app")
+            geoSave.restart()
     }
     onHeightChanged: {
         if (root.visibility === Window.Maximized)
@@ -189,6 +205,8 @@ ApplicationWindow {
             root.appH = h
         else if (root.shellMode === "theater" && h !== root.theaterH)
             root.theaterH = h
+        if (root.geoReady && root.shellMode === "app")
+            geoSave.restart()
     }
 
     // Якорь только у острова и только вне drag — иначе Binding
@@ -295,14 +313,48 @@ ApplicationWindow {
             bridge.selectPage(page)
         bridge.applyIslandClickThrough(false)
         root.enterShell("app", false)
-        root.x = Math.max(40, Math.round((Screen.width - root.appW) / 2))
-        root.y = Math.max(40, Math.round((Screen.height - root.appH) / 2))
+        root.restoreAppGeometry()
+    }
+    function captionOnThisScreen() {
+        var screens = Qt.application.screens
+        var idx = Number(bridge.settings.caption_screen)
+        if (idx < 0 || !screens || screens.length < 2 || idx >= screens.length)
+            return true
+        return screens[idx] === Screen
+    }
+    function restoreAppGeometry() {
+        var savedX = Number(bridge.settings.app_x)
+        var savedY = Number(bridge.settings.app_y)
+        var savedW = Number(bridge.settings.app_w)
+        var savedH = Number(bridge.settings.app_h)
+        if (savedW >= 720)
+            root.appW = Math.max(root.appMinW, savedW)
+        if (savedH >= 480)
+            root.appH = Math.max(root.appMinH, savedH)
+        if (savedX >= 0) {
+            root.x = savedX
+            root.y = Math.max(0, savedY)
+        } else {
+            root.x = Math.max(40, Math.round((Screen.width - root.appW) / 2))
+            root.y = Math.max(40, Math.round((Screen.height - root.appH) / 2))
+        }
+    }
+    function focusIsTextEdit() {
+        var item = root.activeFocusItem
+        if (!item)
+            return false
+        var name = String(item)
+        return name.indexOf("TextField") >= 0
+            || name.indexOf("TextArea") >= 0
+            || name.indexOf("TextInput") >= 0
+            || name.indexOf("TextEdit") >= 0
     }
     function openTheater() {
         bridge.selectPage("live")
         bridge.applyIslandClickThrough(false)
-        // Единое Live-окно: отдельное окно зала не дублирует текст поверх.
-        bridge.setSetting("caption_overlay", false)
+        // Зал на другом экране не гасим: он не дублирует эту сцену.
+        if (root.captionOnThisScreen())
+            bridge.setSetting("caption_overlay", false)
         // Пресет размера подхватываем только если сцена ещё не тянулась.
         var preset = root.theaterSizes
         if (root.theaterX < 0) {
@@ -330,7 +382,8 @@ ApplicationWindow {
             root.showNormal()
         root.enterShell("island", false)
         // Во время диктовки остров обязан принимать клики (стоп / отмена).
-        if (bridge.page === "dictation" && (bridge.recording || bridge.busy))
+        if ((bridge.captureMode === "dictation" || bridge.page === "dictation")
+                && (bridge.recording || bridge.busy))
             bridge.applyIslandClickThrough(false)
         else
             bridge.applyIslandClickThrough(Boolean(bridge.settings.island_click_through))
@@ -353,8 +406,8 @@ ApplicationWindow {
             // Главное окно по центру экрана, с боковой навигацией и Live.
             bridge.selectPage(bridge.page && bridge.page.length ? bridge.page : "live")
             bridge.applyIslandClickThrough(false)
-            root.x = Math.max(40, Math.round((Screen.width - root.appW) / 2))
-            root.y = Math.max(40, Math.round((Screen.height - root.appH) / 2))
+            root.restoreAppGeometry()
+            root.geoReady = true
         } else {
             root.x = Math.round(root.islandCenterX - root.islandCanvasW / 2)
             root.y = root.islandTopY
@@ -399,7 +452,8 @@ ApplicationWindow {
                 quietTimer.stop()
                 root.quietHeld = false
             }
-            if (root.shellMode === "island" && bridge.page === "dictation"
+            if (root.shellMode === "island"
+                    && (bridge.captureMode === "dictation" || bridge.page === "dictation")
                     && (bridge.recording || bridge.busy))
                 bridge.applyIslandClickThrough(false)
         }
@@ -676,9 +730,26 @@ ApplicationWindow {
         }
     }
 
+    Timer {
+        id: geoSave
+        interval: 400
+        onTriggered: {
+            if (!root.geoReady || root.shellMode !== "app")
+                return
+            bridge.rememberAppGeometry(
+                Math.round(root.x), Math.round(root.y),
+                Math.round(root.width), Math.round(root.height)
+            )
+        }
+    }
+    onXChanged: if (root.geoReady && root.shellMode === "app") geoSave.restart()
+    onYChanged: if (root.geoReady && root.shellMode === "app") geoSave.restart()
+
     Shortcut {
         sequence: "Escape"
         onActivated: {
+            if (root.focusIsTextEdit())
+                return
             if (bridge.busy)
                 bridge.cancel()
             else if (bridge.notice.length > 0)
@@ -704,7 +775,8 @@ ApplicationWindow {
         // Диктовка всегда принимает клики: иначе «чёрный блок» без кнопок.
         clickThrough: Boolean(bridge.settings.island_click_through) && root.shellMode === "island"
                        && !root.dragging
-                       && !(bridge.page === "dictation" && (bridge.recording || bridge.busy))
+                       && !((bridge.captureMode === "dictation" || bridge.page === "dictation")
+                            && (bridge.recording || bridge.busy))
         onRequestTheater: root.openTheater()
         onRequestApp: root.openApp(page)
         onRequestModePick: root.islandModesOpen = true
@@ -793,11 +865,12 @@ ApplicationWindow {
                             { key: "assistant", icon: "assistant", title: "Ассистент", detail: "Чат по записи" }
                         ]
                         readonly property var secondaryModel: [
+                            { key: "monitor", icon: "monitor", title: "Эфир", detail: "Ключевые слова" },
                             { key: "history", icon: "history", title: "История", detail: "Сессии" },
                             { key: "models", icon: "models", title: "Модели", detail: "Whisper" },
                             { key: "settings", icon: "settings", title: "Среда", detail: "Устройства" }
                         ]
-                        readonly property var secondaryKeys: ["history", "models", "settings"]
+                        readonly property var secondaryKeys: ["monitor", "history", "models", "settings"]
                         property bool moreUserOpen: false
                         readonly property bool moreExpanded: moreUserOpen
                                                           || secondaryKeys.indexOf(bridge.page) >= 0
@@ -1236,6 +1309,15 @@ ApplicationWindow {
                         asynchronous: false
                         active: wanted
                         source: "AssistantPage.qml"
+                        onCurrentChanged: if (current) wanted = true
+                        Component.onCompleted: if (current) wanted = true
+                    }
+                    Loader {
+                        readonly property bool current: StackLayout.isCurrentItem
+                        property bool wanted: false
+                        asynchronous: false
+                        active: wanted
+                        source: "MonitorPage.qml"
                         onCurrentChanged: if (current) wanted = true
                         Component.onCompleted: if (current) wanted = true
                     }

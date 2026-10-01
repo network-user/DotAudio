@@ -27,6 +27,10 @@ def test_pcm_ring_tracks_written_seconds() -> None:
     ring = PcmRing(seconds=1.0, sample_rate=100)
     ring.write(np.ones(50, dtype=np.float32))
     assert ring.written_seconds == pytest.approx(0.5)
+    assert ring.truncated is False
+    ring.write(np.ones(80, dtype=np.float32))
+    assert ring.truncated is True
+    assert ring.capacity_seconds == pytest.approx(1.0)
 
 
 def test_pcm_ring_slice_returns_requested_window() -> None:

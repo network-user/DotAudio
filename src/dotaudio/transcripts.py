@@ -544,14 +544,22 @@ def apply_keyword_cooldown(
     last_fired: dict[str, float],
     now: float,
     cooldown_seconds: float = 20.0,
+    scope: str = "",
 ) -> list[str]:
-    """Keep the first hit of a keyword, then ignore repeats until cooldown elapses."""
+    """Keep the first hit of a keyword, then ignore repeats until cooldown elapses.
+
+    ``scope`` is a channel or job name. The same word on another channel
+    keeps its own timer; an empty scope preserves the old global key.
+    """
 
     if cooldown_seconds < 0:
         raise ValueError("cooldown_seconds must be >= 0")
+    scope_key = _normalise(scope).strip() if scope else ""
     fresh: list[str] = []
     for keyword in matches:
         key = _normalise(keyword)
+        if scope_key:
+            key = f"{scope_key}\0{key}"
         previous = last_fired.get(key)
         if previous is not None and now - previous < cooldown_seconds:
             continue

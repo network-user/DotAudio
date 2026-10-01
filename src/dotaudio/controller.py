@@ -116,6 +116,7 @@ from dotaudio.translate import (
     needs_post_translate,
     next_speech_mode,
     normalize_speech_mode,
+    post_pair,
     speech_mode_from_language_task,
     speech_mode_hint,
     speech_mode_label,
@@ -153,7 +154,7 @@ DEFAULTS = {
     "model": "small", "device": "auto", "language": "ru", "task": "transcribe",
     # Режимы речи для Live / диктовки / транскрибации. language+task
     # остаются полями RecognitionConfig и синхронизируются с speech_mode.
-    # en_ru - Whisper language=en + локальный OPUS-MT EN→RU (см. translate.py).
+    # en_ru / ru_en - Whisper на языке речи + локальный OPUS-MT (translate.py).
     "speech_mode": "ru",
     "backend": "local", "server_url": "http://127.0.0.1:8765", "source": "microphone",
     # Windows: system loopback. Linux/macOS: microphone until a monitor/BlackHole exists.
@@ -162,6 +163,7 @@ DEFAULTS = {
     "channels": "", "profile": "balanced", "output_device": "", "loopback_device": "",
     "island_opacity": 0.94, "island_click_through": False, "island_snap": True,
     "island_x": -1, "island_y": 32,
+    "app_x": -1, "app_y": -1, "app_w": 1220, "app_h": 790,
     "caption_overlay": False, "caption_size": "md", "caption_contrast": "normal",
     "caption_position": "bottom", "caption_x": -1, "caption_y": -1,
     "caption_screen": -1, "caption_autohide": False, "caption_locked": True,
@@ -623,6 +625,10 @@ class Controller(QObject):
     doctorFinished = Signal(object)
     # Успешная транскрибация записана в историю: GUI обновляет списки.
     transcriptPersisted = Signal(str)
+    historyChanged = Signal()
+    historyFetched = Signal(int, object)
+    hitsChanged = Signal()
+    monitorChanged = Signal()
     # Открыть ассистента с уже сохранённой записью транскрибации.
     openAssistantWithRecord = Signal(str)
     diarizeProbed = Signal("QVariantMap")
@@ -675,6 +681,9 @@ class Controller(QObject):
         if self.desktop.available and str(self._settings.get("quit_hotkey")) != "Ctrl+Alt+X":
             QTimer.singleShot(0, self._apply_quit_hotkey)
         self._page, self._state = "live", "idle"
+        self._capture_mode = ""
+        self._history_token = 0
+        self._monitor_note = ""
         self._status = "Готов к работе"
         self._notice = ""
         self._level = 0.0
@@ -881,7 +890,9 @@ class Controller(QObject):
         self._watch_queue: list[str] = []
         self._pcm_rings: dict[str, PcmRing] = {}
         self._live_wavs: dict[str, WavStream] = {}
+        self._dictation_wavs: dict[str, WavStream] = {}
         self._watch = WatchFolder(None, self._on_watch_file, poll_seconds=2.0)
+        self.historyFetched.connect(self._apply_history)
         self.refreshHistory("")
         self._hits = self.store.list_keyword_events(limit=200)
         self.refreshDevices()
@@ -936,11 +947,20 @@ class Controller(QObject):
     @Property("QVariantList", notify=segmentsChanged)
     def segments(self): return self._segments
 
-    @Property("QVariantList", notify=changed)
+    @Property("QVariantList", notify=historyChanged)
     def history(self): return self._history
 
-    @Property("QVariantList", notify=changed)
+    @Property(str, notify=historyChanged)
+    def historyQuery(self): return self._query
+
+    @Property("QVariantList", notify=hitsChanged)
     def hits(self): return self._hits
+
+    @Property(str, notify=monitorChanged)
+    def monitorNote(self): return self._monitor_note
+
+    @Property(str, notify=changed)
+    def captureMode(self): return self._capture_mode
 
     @Property("QVariantList", notify=changed)
     def devices(self): return self._devices
@@ -1674,14 +1694,25 @@ class Controller(QObject):
     def translateModelReady(self):
         return bool(self._translate_state.get("ready"))
 
+    def _mt_pair(self) -> str:
+        pair = post_pair(self._settings.get("speech_mode"))
+        if not pair:
+            return "en-ru"
+        return f"{pair[0]}-{pair[1]}"
+
+    def _mt_label(self) -> str:
+        return "RU→EN" if self._mt_pair() == "ru-en" else "EN→RU"
+
     @Slot()
     def prepareTranslateModel(self):
-        """Скачать и подготовить локальный EN→RU, если его ещё нет."""
+        """Скачать локальный переводчик выбранного направления, если его ещё нет."""
 
+        pair = self._mt_pair()
+        label = self._mt_label()
         if self._translate_preparing:
             return
-        if self._translator.ready():
-            self._translate_state = dict(self._translator.status())
+        if self._translator.ready(pair):
+            self._translate_state = dict(self._translator.status(pair))
             self.changed.emit()
             return
         self._translate_preparing = True
@@ -1689,8 +1720,9 @@ class Controller(QObject):
         self._translate_state = {
             "ready": False,
             "phase": "download",
-            "message": "Скачиваем локальную модель перевода…",
+            "message": f"Скачиваем локальную модель перевода {label}…",
             "ratio": 0.0,
+            "pair": pair,
         }
         self.changed.emit()
 
@@ -1707,7 +1739,9 @@ class Controller(QObject):
         def work() -> None:
             error = ""
             try:
-                self._translator.ensure(on_progress=progress, cancel=self._translate_cancel)
+                self._translator.ensure(
+                    on_progress=progress, cancel=self._translate_cancel, pair=pair
+                )
             except Exception as exc:  # noqa: BLE001
                 error = str(exc) or exc.__class__.__name__
             self._translate_preparing = False
@@ -1717,11 +1751,12 @@ class Controller(QObject):
                     "phase": "error",
                     "message": error,
                     "ratio": 0.0,
+                    "pair": pair,
                 }
                 self.logArrived.emit("error", f"Переводчик: {error}")
             else:
-                self._translate_state = dict(self._translator.status())
-                self._record_log("success", "Локальный переводчик EN→RU готов.")
+                self._translate_state = dict(self._translator.status(pair))
+                self._record_log("success", f"Локальный переводчик {label} готов.")
             self.changed.emit()
 
         threading.Thread(target=work, name="dotaudio-mt-prepare", daemon=True).start()
@@ -1758,17 +1793,20 @@ class Controller(QObject):
             self.store.save_settings(self._settings)
 
     def _translate_segment(self, segment: dict) -> dict:
-        """Post-ASR EN→RU on the worker thread when speech_mode needs it."""
+        """Post-ASR translation on the worker thread when speech_mode needs it."""
 
         mode = self._settings.get("speech_mode")
         if not needs_post_translate(mode):
             return segment
-        if not self._translator.ready():
+        pair = self._mt_pair()
+        label = self._mt_label()
+        shown = "английский" if pair == "en-ru" else "русский"
+        if not self._translator.ready(pair):
             if not self._translate_notice_shown:
                 self._translate_notice_shown = True
                 self.logArrived.emit(
                     "warning",
-                    "Режим EN→RU без локальной модели: показан английский текст. "
+                    f"Режим {label} без локальной модели: показан {shown} текст. "
                     "Скачайте переводчик в настройках.",
                 )
             return segment
@@ -1778,7 +1816,7 @@ class Controller(QObject):
             self._translate_notice_shown = True
             self.logArrived.emit(
                 "warning",
-                f"Перевод EN→RU не удался, показан английский текст: {error}",
+                f"Перевод {label} не удался, показан {shown} текст: {error}",
             )
         return updated
 
@@ -1790,6 +1828,18 @@ class Controller(QObject):
 
     @Property(str, notify=segmentsChanged)
     def text(self): return " ".join(s["text"].strip() for s in self._segments)
+
+    @Property(bool, notify=segmentsChanged)
+    def hasText(self):
+        return any(str(item.get("text") or "").strip() for item in self._segments)
+
+    @Property(str, notify=segmentsChanged)
+    def tailText(self):
+        for item in reversed(self._segments):
+            text = str(item.get("text") or "").strip()
+            if text:
+                return text if len(text) <= 240 else text[-240:]
+        return ""
 
     @Property(str, notify=captionChanged)
     def caption(self):
@@ -1907,7 +1957,7 @@ class Controller(QObject):
             "model": ("tiny", "base", "small", "medium", "large-v3", "turbo"),
             "device": ("auto", "cpu", "cuda"), "language": ("auto", "ru", "en", "de", "es", "fr", "zh"),
             "task": ("transcribe", "translate"), "backend": ("local", "remote"),
-            "speech_mode": ("ru", "en", "en_ru"),
+            "speech_mode": ("ru", "en", "en_ru", "ru_en"),
             "source": ("microphone", "system"), "live_source": ("microphone", "system", "mixed"),
             "live_sensitivity": ("speech", "everything"),
             "live_draft_model": ("auto", "off", "tiny", "base", "small"),
@@ -1949,11 +1999,18 @@ class Controller(QObject):
             "update_check_enabled", "update_auto_prompt",
         ):
             value = bool(value)
-        if name in ("caption_x", "caption_y", "caption_screen"):
+        if name in (
+            "caption_x", "caption_y", "caption_screen",
+            "app_x", "app_y", "app_w", "app_h",
+        ):
             try:
                 value = int(value)
             except (TypeError, ValueError):
                 return
+        if name == "app_w" and value < 720:
+            return
+        if name == "app_h" and value < 480:
+            return
         source_changed = (
             name in {"live_source", "input_device", "loopback_device", "output_device"}
             and self._settings.get(name) != value
@@ -1965,7 +2022,9 @@ class Controller(QObject):
             self._settings["task"] = task
             self._translate_notice_shown = False
             self._translator.clear()
-            if value == "en_ru" and not self._translator.ready():
+            pair = self._mt_pair()
+            self._translate_state = dict(self._translator.status(pair))
+            if needs_post_translate(value) and not self._translator.ready(pair):
                 QTimer.singleShot(0, self.prepareTranslateModel)
         elif name in ("language", "task"):
             # Старый UI и тесты ещё пишут language/task напрямую.
@@ -2364,6 +2423,11 @@ class Controller(QObject):
                 self.statusChanged.emit()
                 self.logsChanged.emit()
                 return
+            if any(job.get("mode") == "monitor" for job in self._jobs.values()) and value in {
+                "live_backlog", "live_audio_gap", "live_slow",
+            }:
+                self._monitor_note = label
+                self.monitorChanged.emit()
             self._status = label
             if value != self._last_status:
                 self._last_status = value
@@ -3202,18 +3266,17 @@ class Controller(QObject):
                 return
             self._stop_hold()
         if not self._jobs:
-            self._page = "dictation"
             self.desktop.remember_target()
-            # Не collapse главного окна: recreate HWND даёт чёрный квадрат и
-            # ломает ощущение «повтор = стоп». Отдельный сигнал → Tool-остров.
+            # Не переключаем страницу: хоткей поднимает только остров.
+            # Режим всё равно диктовка, даже если открыт Live или история.
             self.dictationIslandRequested.emit()
         hold = bool(self._settings.get("dictate_hold")) and self.desktop.available
         if hold and self._state != "recording":
             self._hold_active = True
-            self._toggle(True)
+            self._toggle(True, "dictation")
             self._hold_timer.start()
             return
-        self._toggle(True)
+        self._toggle(True, "dictation")
 
     def _poll_hold(self):
         if not self._hold_active:
@@ -3241,7 +3304,7 @@ class Controller(QObject):
             return
         self._toggle(False)
 
-    def _toggle(self, hotkey):
+    def _toggle(self, hotkey, force_mode: str = ""):
         if self._state == "recording":
             self._stop_hold()
             self._state = "processing"
@@ -3258,6 +3321,10 @@ class Controller(QObject):
             self.changed.emit()
             return
         if self._jobs:
+            reason = busy_job_reason(self._jobs) or "Уже идёт распознавание."
+            self._notice = reason
+            self._record_log("warning", reason)
+            self.changed.emit()
             return
         self._idle_model_release.stop()
         if not hotkey:
@@ -3279,11 +3346,16 @@ class Controller(QObject):
         self._media_url = ""
         self._clear_media_peaks()
         self._hits = []
+        self.hitsChanged.emit()
         self._started = time.monotonic()
         self._last_signal_at = self._started
         self._last_caption_at = self._started
         self._elapsed = "00:00"
-        mode = self._page if self._page in ("dictation", "live", "monitor") else "dictation"
+        if force_mode in ("dictation", "live", "monitor"):
+            mode = force_mode
+        else:
+            mode = self._page if self._page in ("dictation", "live", "monitor") else "dictation"
+        self._capture_mode = mode
         self._recording_mode = mode
         self._session_mode = mode
         self._session_title = {
@@ -3316,10 +3388,15 @@ class Controller(QObject):
             self._status = "Слушаю · модель загрузится при первой фразе"
         self._last_status = ""
         self._record_log("info", f"Запущен режим: {mode}.")
-        if normalize_speech_mode(self._settings.get("speech_mode")) == "en_ru":
-            if not self._translator.ready():
+        if needs_post_translate(self._settings.get("speech_mode")):
+            if not self._translator.ready(self._mt_pair()):
                 self.prepareTranslateModel()
-                self._notice = "Готовим локальный переводчик EN→RU…"
+                self._notice = f"Готовим локальный переводчик {self._mt_label()}…"
+        if mode == "live" and str(self._settings.get("diarize_engine") or "off") != "off":
+            self._record_log(
+                "info",
+                "Голоса отметим после остановки, по всей записи.",
+            )
         kind, _device = source_for_mode(mode, self._settings)
         sources = [({
             "microphone": "Микрофон",
@@ -3365,6 +3442,8 @@ class Controller(QObject):
             sid = self.store.create_session(name, mode, url or kind, model_tag)
             if mode == "live":
                 self._open_live_wav(sid)
+            elif mode == "dictation":
+                self._open_dictation_wav(sid)
             self._session_id = sid
             if sid == self._session_id:
                 self._session_title = name
@@ -3382,7 +3461,7 @@ class Controller(QObject):
                 self.statusArrived.emit,
                 lambda error, cancelled, sid=sid: self.jobFinished.emit(sid, error, cancelled),
                 on_partial=_emit_partial if mode in ("live", "dictation") else None,
-                catch_up=(mode == "live"),
+                catch_up=(mode in ("live", "monitor")),
                 draft_engine=(
                     self._live_draft_engine(config)
                     if mode == "live" and not use_vosk
@@ -3407,11 +3486,13 @@ class Controller(QObject):
                         ring = self._pcm_rings.setdefault(sid, PcmRing(seconds=90.0))
                         ring.write(audio)
                     elif mode == "dictation":
-                        # Полный take для refine после Stop; WAV на диск не пишем.
                         ring = self._pcm_rings.setdefault(
                             sid, PcmRing(seconds=DICTATION_PCM_SECONDS)
                         )
                         ring.write(audio)
+                        writer = self._dictation_wavs.get(sid)
+                        if writer is not None:
+                            writer.write(audio)
                     elif mode == "live":
                         writer = self._live_wavs.get(sid)
                         if writer is not None:
@@ -3665,6 +3746,7 @@ class Controller(QObject):
                 match_keywords(segment["text"], keywords),
                 self._keyword_cool,
                 time.monotonic(),
+                scope=str(job.get("name") or ""),
             )
             if matches:
                 clip_path = ""
@@ -3679,6 +3761,11 @@ class Controller(QObject):
                         stem=f"{sid[:8]}_{int(float(segment.get('start', 0.0)))}",
                     )
                     clip_path = str(clip) if clip is not None else ""
+                    if not clip_path and ring.truncated:
+                        self._record_log(
+                            "warning",
+                            f"Эфир {job['name']}: клип не сохранён, звук уже вышел из буфера.",
+                        )
                 for keyword in matches:
                     self.store.save_keyword_event(
                         sid,
@@ -3695,9 +3782,11 @@ class Controller(QObject):
                     "matches": ", ".join(matches),
                     "session_id": sid,
                     "clip_path": clip_path,
+                    "clip_missing": not bool(clip_path),
                 }
                 self._hits.insert(0, hit)
                 self._hits = self._hits[:200]
+                self.hitsChanged.emit()
                 self._record_log("warning", f"Совпадение в эфире {job['name']}: {', '.join(matches)}")
         elif sid == self._session_id:
             self._record_log("success", f"Добавлен сегмент {len(self._segments)}: {segment['text'][:80]}")
@@ -3734,6 +3823,13 @@ class Controller(QObject):
             return False
         joined = join_fragments(str(previous.get("text", "")), bool(previous.get("cut")), text)
         end = max(float(previous.get("end", 0.0)), float(segment.get("end", 0.0)))
+        new_source = str(segment.get("source_text") or "").strip()
+        source_joined = ""
+        if new_source or previous.get("source_text"):
+            prev_source = str(previous.get("source_text") or previous.get("text") or "")
+            source_joined = join_fragments(
+                prev_source, bool(previous.get("cut")), new_source or text
+            )
         merged = {
             **previous,
             "end": end,
@@ -3744,7 +3840,11 @@ class Controller(QObject):
             "text": joined,
             "cut": bool(segment.get("cut")),
         }
-        self.store.extend_segment(sid, int(previous["id"]), end, joined)
+        if source_joined:
+            merged["source_text"] = source_joined
+            self.store.extend_segment(sid, int(previous["id"]), end, joined, source_joined)
+        else:
+            self.store.extend_segment(sid, int(previous["id"]), end, joined)
         self._segments = [*self._segments[:-1], merged]
         self._open_phrase = sentence_open(joined, bool(segment.get("cut")))
         self.segmentsChanged.emit()
@@ -3839,8 +3939,11 @@ class Controller(QObject):
         self.statusChanged.emit()
         self.changed.emit()
 
-    def _start_dictation_refine(self, sid, audio, *, hotkey: bool) -> None:
-        """Re-decode the whole take in two passes, then paste and drop PCM."""
+    def _start_dictation_refine(self, sid, audio, *, hotkey: bool, audio_path: str = "") -> None:
+        """Re-decode the whole take in two passes, then paste and drop PCM.
+
+        A take longer than the in-memory ring is read from ``audio_path``.
+        """
 
         cancel = threading.Event()
         self._jobs[sid] = {
@@ -3848,6 +3951,7 @@ class Controller(QObject):
             "mode": "dictation_refine",
             "hotkey": bool(hotkey),
             "name": "Диктовка",
+            "audio_path": str(audio_path or ""),
         }
         self._state = "processing"
         self._status = STATUS_LABELS["dictation_refine_1"]
@@ -3855,8 +3959,9 @@ class Controller(QObject):
         self._partial_source = ""
         self.changed.emit()
 
-        def process(sid=sid, samples=audio, cancel=cancel):
+        def process(sid=sid, samples=audio, cancel=cancel, wav=str(audio_path or "")):
             error = ""
+            source = wav if wav else samples
             try:
                 passes = (
                     ("dictation_refine_1", replace(self._config(), profile="fast")),
@@ -3872,7 +3977,7 @@ class Controller(QObject):
                         bucket.append(self._translate_segment(dict(segment)))
 
                     self.engine.transcribe(
-                        samples, config, cancel, on_segment, self.statusArrived.emit
+                        source, config, cancel, on_segment, self.statusArrived.emit
                     )
                     if cancel.is_set():
                         break
@@ -3912,6 +4017,41 @@ class Controller(QObject):
         QTimer.singleShot(400 if (self._settings.get("auto_paste", True) and hotkey) else 80,
                           self.dictationIslandDismiss.emit)
         return False
+
+    def _dictation_wav_path(self, sid: str) -> Path:
+        return Path(self._data_dir) / "dictation" / f"{sid}.wav"
+
+    def _open_dictation_wav(self, sid: str) -> Path | None:
+        """Keep the full dictation take on disk once it outgrows the ring."""
+
+        path = self._dictation_wav_path(sid)
+        try:
+            self._dictation_wavs[sid] = WavStream(path)
+        except Exception as exc:  # noqa: BLE001
+            self._record_log("warning", f"Не удалось открыть запись диктовки: {exc}")
+            return None
+        self.store.set_session_audio_path(sid, str(path))
+        return path
+
+    def _close_dictation_wav(self, sid: str) -> Path | None:
+        writer = self._dictation_wavs.pop(sid, None)
+        if writer is None:
+            return None
+        try:
+            return writer.close()
+        except Exception as exc:  # noqa: BLE001
+            self._record_log("warning", f"Не удалось закрыть запись диктовки: {exc}")
+            return Path(writer.path)
+
+    def _drop_dictation_file(self, path: Path | None, sid: str) -> None:
+        if path is not None and Path(path).is_file():
+            try:
+                Path(path).unlink()
+            except OSError:
+                self._record_log(
+                    "warning", f"Не удалось удалить временный звук диктовки: {Path(path).name}"
+                )
+        self.store.set_session_audio_path(sid, "")
 
     def _live_wav_path(self, sid: str) -> Path:
         return Path(self._data_dir) / "live" / f"{sid}.wav"
@@ -4041,11 +4181,30 @@ class Controller(QObject):
         mode = job.get("mode")
         if mode == "dictation" and not cancelled and not error:
             ring = self._pcm_rings.pop(sid, None)
+            wav_path = self._close_dictation_wav(sid)
             audio = ring.dump() if ring is not None else None
+            truncated = bool(ring is not None and ring.truncated)
             min_samples = int(DICTATION_REFINE_MIN_SECONDS * SAMPLE_RATE)
+            file_ready = wav_path is not None and Path(wav_path).is_file()
+            if truncated and file_ready:
+                self._record_log(
+                    "info",
+                    "Диктовка длиннее 5 минут: уточняем по файлу, начало не отбрасываем.",
+                )
+                self._start_dictation_refine(
+                    sid, audio, hotkey=bool(job.get("hotkey")), audio_path=str(wav_path)
+                )
+                return
+            if truncated and not file_ready:
+                self._record_log(
+                    "warning",
+                    "Начало диктовки не попало в память: файл записи не открылся.",
+                )
             if audio is not None and audio.size >= min_samples:
+                self._drop_dictation_file(wav_path, sid)
                 self._start_dictation_refine(sid, audio, hotkey=bool(job.get("hotkey")))
                 return
+            self._drop_dictation_file(wav_path, sid)
             empty_dictation = self._deliver_dictation_text(
                 sid, hotkey=bool(job.get("hotkey"))
             )
@@ -4059,19 +4218,53 @@ class Controller(QObject):
             )
             return
 
+        keep_live_audio = False
         if mode == "live" and not cancelled and not error:
+            if str(self._settings.get("diarize_engine") or "off") != "off":
+                self._record_log(
+                    "info",
+                    "Остановка Live. Размечаем голоса по сохранённой записи.",
+                )
             wav_path = self._close_live_wav(sid)
             if wav_path is not None and self._live_wav_ready(wav_path):
                 self._start_live_process(sid, wav_path)
                 return
             self._discard_live_audio(sid)
         elif mode == "live":
-            self._discard_live_audio(sid)
+            wav_path = self._close_live_wav(sid)
+            keep_live_audio = (
+                bool(cancelled)
+                and not error
+                and str(self._settings.get("diarize_engine") or "off") != "off"
+                and wav_path is not None
+                and self._live_wav_ready(wav_path)
+            )
+            if keep_live_audio:
+                self._record_log(
+                    "info",
+                    "Звук Live сохранён. Голоса размечаются после остановки: откройте запись в истории.",
+                )
+            else:
+                self._discard_live_audio(sid)
         elif mode == "live_process":
             self._discard_live_audio(sid)
+        elif mode == "dictation_refine":
+            saved = str(job.get("audio_path") or "")
+            if saved and not error and not cancelled:
+                self._drop_dictation_file(Path(saved), sid)
+            elif saved:
+                self._record_log(
+                    "warning",
+                    "Файл диктовки оставлен: уточнение не закончилось.",
+                )
 
         self._pcm_rings.pop(sid, None)
+        dictation_wavs = getattr(self, "_dictation_wavs", None)
+        if isinstance(dictation_wavs, dict):
+            dictation_wavs.pop(sid, None)
         finish_status = "error" if error else "cancelled" if cancelled else "completed"
+        if keep_live_audio:
+            finish_status = "interrupted"
         if mode == "live_process" and cancelled:
             session = self.store.get_session(sid)
             if session and any(
@@ -4147,22 +4340,39 @@ class Controller(QObject):
         if self._closing and not self._jobs:
             self.shutdownReady.emit()
 
-    def _paste(self):
-        inserted = self.desktop.paste()
+    def _paste_notice_text(self, inserted: bool) -> str:
+        shortcut = str(self._settings.get("paste_last_hotkey") or "Shift+Alt+Z")
         if inserted:
-            self._notice = "Текст вставлен и сохранён в буфере."
-        elif getattr(self.desktop, "last_paste_block", "") == "elevated":
-            shortcut = str(self._settings.get("paste_last_hotkey") or "Shift+Alt+Z")
-            self._notice = (
-                "Целевое окно запущено от имени администратора — вставка "
+            return "Текст вставлен и сохранён в буфере."
+        block = str(getattr(self.desktop, "last_paste_block", "") or "")
+        if block == "elevated":
+            return (
+                "Целевое окно запущено от имени администратора. Вставка "
                 f"заблокирована системой. Текст в буфере: Ctrl+V или {shortcut}."
             )
-        else:
-            shortcut = str(self._settings.get("paste_last_hotkey") or "Shift+Alt+Z")
-            self._notice = (
-                f"Текст в буфере. Нажмите Ctrl+V в нужном поле или {shortcut}, "
-                "чтобы вставить последний текст."
+        if block == "focus":
+            return (
+                "Фокус ушёл в другое окно. Текст в буфере: вернитесь в поле "
+                f"и нажмите Ctrl+V или {shortcut}."
             )
+        if block == "no_target":
+            return (
+                "Нет окна, куда вставлять. Текст в буфере: кликните в поле "
+                f"и нажмите Ctrl+V или {shortcut}."
+            )
+        if block == "sendinput":
+            return (
+                "Система не приняла вставку. Текст в буфере: Ctrl+V "
+                f"или {shortcut}."
+            )
+        return (
+            f"Текст в буфере. Нажмите Ctrl+V в нужном поле или {shortcut}, "
+            "чтобы вставить последний текст."
+        )
+
+    def _paste(self):
+        inserted = self.desktop.paste()
+        self._notice = self._paste_notice_text(bool(inserted))
         self.changed.emit()
 
 
@@ -4227,10 +4437,11 @@ class Controller(QObject):
             return
         QApplication.clipboard().setText(text)
         self.desktop.remember_target()
-        if self.desktop.paste():
+        inserted = self.desktop.paste()
+        if inserted:
             self._notice = "Последний текст вставлен. Он также в буфере."
         else:
-            self._notice = "Текст в буфере. Нажмите Ctrl+V в нужном поле."
+            self._notice = self._paste_notice_text(False)
         self._record_log("success", "Запрошена вставка последнего текста.")
         self.changed.emit()
 
@@ -4254,14 +4465,50 @@ class Controller(QObject):
         self._record_log("success", "Фраза скопирована в буфер обмена.")
         self.changed.emit()
 
+    @Slot(int, int, int, int)
+    def rememberAppGeometry(self, x, y, w, h):
+        """Запомнить окно приложения. Без сигнала: иначе геометрия зациклится."""
+
+        try:
+            width = int(w)
+            height = int(h)
+        except (TypeError, ValueError):
+            return
+        if width < 720 or height < 480:
+            return
+        self._settings["app_x"] = int(x)
+        self._settings["app_y"] = int(y)
+        self._settings["app_w"] = width
+        self._settings["app_h"] = height
+        self.store.save_settings(self._settings)
+
     @Slot(str)
     def refreshHistory(self, query):
-        self._query = query
-        semantic = bool(self._settings.get("history_semantic", True))
-        self._history = self.store.search_sessions(
-            query, semantic=semantic and bool(str(query or "").strip())
+        self._query = str(query or "")
+        self._history_token = int(getattr(self, "_history_token", 0)) + 1
+        token = self._history_token
+        semantic = bool(self._settings.get("history_semantic", True)) and bool(
+            self._query.strip()
         )
-        self.changed.emit()
+        query_text = self._query
+
+        def work() -> None:
+            try:
+                rows = self.store.search_sessions(
+                    query_text, limit=80, semantic=semantic, snippet=True
+                )
+            except Exception as exc:  # noqa: BLE001
+                rows = []
+                self.logArrived.emit("warning", f"Поиск истории не удался: {exc}")
+            self.historyFetched.emit(token, rows)
+
+        threading.Thread(target=work, name="dotaudio-history", daemon=True).start()
+
+    def _apply_history(self, token: int, rows) -> None:
+        if int(token) != int(getattr(self, "_history_token", 0)):
+            return
+        self._history = [dict(row) if isinstance(row, dict) else row for row in (rows or [])]
+        self.historyChanged.emit()
 
     def _on_transcript_persisted(self, _session_id: str) -> None:
         """Обновить список истории после сохранения страницы «Транскрибация»."""
@@ -5106,8 +5353,13 @@ class Controller(QObject):
                     pass
             session_id = self._trans_result_session_id
             if self._trans_cancel.is_set():
+                kept = bool(self._trans_result_session_id)
                 self.transcribeTick.emit({"phase": "idle", "progress": 0.0, "stage": ""})
-                self.transcribeStatus.emit("Распознавание отменено (частичный результат не сохранён).")
+                self.transcribeStatus.emit(
+                    "Распознавание отменено. Уже распознанные фразы сохранены в истории."
+                    if kept
+                    else "Распознавание отменено."
+                )
             elif text.startswith("Ошибка"):
                 self.transcribeTick.emit({
                     "phase": "idle", "progress": 0.0, "stage": "", "error": text,
@@ -5188,7 +5440,7 @@ class Controller(QObject):
         stored = f"[{label}] {body}" if label else body
         self.store.update_segment(session_id, segment_id, stored)
 
-    def _recognize_file(self, path: str) -> tuple[list[dict], str, str]:
+    def _recognize_file(self, path: str, session_id: str = "") -> tuple[list[dict], str, str]:
         """Локальный ASR + необязательные голоса. В базу не пишет."""
 
         duration = (
@@ -5244,6 +5496,11 @@ class Controller(QObject):
             if segment.get("source_text"):
                 row["source_text"] = segment.get("source_text")
             collected.append(row)
+            if session_id and row["text"]:
+                try:
+                    self.store.append_segments(session_id, [row])
+                except Exception:  # noqa: BLE001
+                    pass
             end = float(row["end"])
             progress = min(0.99, end / duration) if duration > 0 else -1.0
             if gate is not None and not gate.allow():
@@ -5303,10 +5560,31 @@ class Controller(QObject):
         return self._identify_voices(path, collected, audio=audio)
 
     def _transcribe_local(self, path: str) -> str:
-        rows, engine, note = self._recognize_file(path)
+        media = Path(path)
+        session_id = self.store.create_session(
+            media.name,
+            "transcript",
+            str(media),
+            str(self._settings.get("model") or "small"),
+        )
+        self._trans_result_session_id = session_id
+        self.transcribeTick.emit({"sessionId": session_id})
+        rows, engine, note = self._recognize_file(path, session_id)
         if self._trans_cancel.is_set():
+            session = self.store.get_session(session_id) or {}
+            kept = any(
+                str(item.get("text") or "").strip()
+                for item in session.get("segments") or []
+            )
+            if kept:
+                self.store.finish_session(session_id, "interrupted")
+            else:
+                self.store.delete_session(session_id)
+                self._trans_result_session_id = ""
             return ""
         if not rows:
+            self.store.delete_session(session_id)
+            self._trans_result_session_id = ""
             model = str(self._settings.get("model") or "small")
             disk_ready = bool(Engine.disk_status(model).get("ready"))
             return "Ошибка: " + empty_transcript_reason(model, disk_ready)
@@ -5315,7 +5593,7 @@ class Controller(QObject):
             self._probe_wav_duration(path),
             max((float(row.get("end", 0.0)) for row in rows), default=0.0),
         )
-        session_id = self._persist_transcript(path, rows)
+        session_id = self._persist_transcript(path, rows, session_id=session_id)
         self._trans_result_session_id = session_id
         self.transcribeTick.emit({
             "segments": rows,
@@ -5352,10 +5630,13 @@ class Controller(QObject):
                 item["confidence"] = -1.0
             if use_speaker:
                 item["speaker"] = speaker
+            source = str(row.get("source_text") or "").strip()
+            if source and source != text:
+                item["source_text"] = source
             payload.append(item)
         return payload
 
-    def _persist_transcript(self, path: str, rows: list[dict]) -> str:
+    def _persist_transcript(self, path: str, rows: list[dict], session_id: str = "") -> str:
         """Записать результат страницы «Транскрибация» в историю.
 
         Текст хранится без префикса ``[Имя]``, если Store уже принимает
@@ -5367,13 +5648,16 @@ class Controller(QObject):
         kept = [row for row in rows if str(row.get("text") or "").strip()]
         if not payload:
             return ""
-        session_id = self.store.create_session(
-            media.name,
-            "transcript",
-            str(media),
-            str(self._settings.get("model") or "small"),
-        )
-        identifiers = self.store.append_segments(session_id, payload)
+        if session_id:
+            identifiers = self.store.replace_segments(session_id, payload)
+        else:
+            session_id = self.store.create_session(
+                media.name,
+                "transcript",
+                str(media),
+                str(self._settings.get("model") or "small"),
+            )
+            identifiers = self.store.append_segments(session_id, payload)
         for row, seg_id in zip(kept, identifiers, strict=False):
             row["id"] = int(seg_id)
         self.store.finish_session(session_id, "completed")

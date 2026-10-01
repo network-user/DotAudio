@@ -54,12 +54,11 @@ Window {
     readonly property bool liveEmpty: bridge.displayCaption.length === 0
     readonly property int closedCount: bridge.segments.length
     readonly property string previousText: {
-        var items = bridge.segments
-        var count = overlay.closedCount
         if (!overlay.liveEmpty)
-            return count > 0 ? String(items[count - 1].text) : ""
+            return bridge.tailText
+        var count = overlay.closedCount
         if (bridge.settledCaption.length > 0 && count >= 2)
-            return String(items[count - 2].text)
+            return String(bridge.segments[count - 2].text)
         return ""
     }
     readonly property int captionSize: bridge.settings.caption_size === "lg" ? 44
@@ -147,7 +146,7 @@ Window {
         id: card
         anchors.fill: parent
         radius: Theme.radiusLg
-        color: overlay.highContrast ? Theme.overlayFillHigh : Theme.overlayFill
+        color: "transparent"
         border.width: 1
         border.color: Theme.border
         transform: Translate { y: overlay.entry }
@@ -229,6 +228,17 @@ Window {
             }
         }
 
+        Rectangle {
+            anchors.left: stage.left
+            anchors.right: stage.right
+            anchors.top: stage.top
+            anchors.bottom: stage.bottom
+            anchors.margins: -14
+            radius: Theme.radiusMd
+            color: overlay.highContrast ? Theme.overlayFillHigh : "#d40a0b0d"
+            z: -1
+        }
+
         CaptionStage {
             id: stage
             anchors.left: parent.left
@@ -248,6 +258,7 @@ Window {
             ink: overlay.highContrast ? "#ffffff" : Theme.text
             mutedInk: overlay.highContrast ? "#d8d8d4" : Theme.muted
             reduceMotion: Boolean(bridge.settings.reduce_motion)
+            glyphOutline: true
         }
     }
 }

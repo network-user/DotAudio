@@ -566,7 +566,8 @@ def test_speech_mode_sets_language_task_and_config() -> None:
         {
             "clear": staticmethod(lambda: None),
             "last_error": "",
-            "ready": staticmethod(lambda: True),
+            "ready": staticmethod(lambda *args, **kwargs: True),
+            "status": staticmethod(lambda *args, **kwargs: {"ready": True, "phase": "ready", "message": ""}),
         },
     )()
     controller._translate_notice_shown = False

@@ -24,39 +24,53 @@ SPEECH_MODES: dict[str, tuple[str, str]] = {
     "ru": ("ru", "transcribe"),
     "en": ("en", "transcribe"),
     "en_ru": ("en", "transcribe"),
+    "ru_en": ("ru", "transcribe"),
 }
 
-SPEECH_MODE_ORDER = ("ru", "en", "en_ru")
+SPEECH_MODE_ORDER = ("ru", "en", "en_ru", "ru_en")
 
 SPEECH_MODE_LABELS = {
     "ru": "Русский",
     "en": "English",
     "en_ru": "EN → RU",
+    "ru_en": "RU → EN",
 }
 
 SPEECH_MODE_HINTS = {
     "ru": "Распознавание русской речи как есть",
     "en": "Распознавание английской речи как есть",
     "en_ru": "Английская речь → русский текст (локальный перевод)",
+    "ru_en": "Русская речь → английский текст (локальный перевод)",
 }
 
 POST_TRANSLATE = {
     "en_ru": ("en", "ru"),
+    "ru_en": ("ru", "en"),
 }
 
 # Official OPUS-MT Marian package (Helsinki-NLP / CSC). Downloaded once, then
 # converted with the ct2-opus-mt-converter that ships with ctranslate2.
 OPUS_EN_RU_URL = "https://object.pouta.csc.fi/OPUS-MT-models/en-ru/opus-2020-02-11.zip"
 OPUS_EN_RU_SIZE_BYTES = 298_000_000  # approximate; progress still works without exact size
+OPUS_RU_EN_URL = "https://object.pouta.csc.fi/OPUS-MT-models/ru-en/opus-2020-02-11.zip"
 MT_KIND = "mt"
 MT_PAIR = "en-ru"
+MT_PAIRS: dict[str, dict[str, object]] = {
+    "en-ru": {
+        "url": OPUS_EN_RU_URL,
+        "bytes": OPUS_EN_RU_SIZE_BYTES,
+        "zip": "opus-en-ru.zip",
+    },
+    "ru-en": {
+        "url": OPUS_RU_EN_URL,
+        "bytes": OPUS_EN_RU_SIZE_BYTES,
+        "zip": "opus-ru-en.zip",
+    },
+}
 
 
 def normalize_speech_mode(value: object) -> str:
-    mode = str(value or "ru").strip().lower()
-    # Old Whisper-translate mode is gone: fall back to plain English ASR.
-    if mode == "ru_en":
-        return "en"
+    mode = str(value or "ru").strip().lower().replace("-", "_")
     return mode if mode in SPEECH_MODES else "ru"
 
 
@@ -83,7 +97,8 @@ def speech_mode_from_language_task(language: object, task: object) -> str:
 
     lang = str(language or "ru").strip().lower()
     work = str(task or "transcribe").strip().lower()
-    # Whisper translate used to mean RU→EN; that mode is removed.
+    # Старая задача Whisper translate не хранила направление. Новый RU→EN
+    # включается только явным speech_mode.
     if work == "translate":
         return "en"
     if lang == "en":
@@ -101,56 +116,71 @@ def post_pair(mode: object) -> tuple[str, str] | None:
     return POST_TRANSLATE.get(normalize_speech_mode(mode))
 
 
-def mt_root(data_dir: Path) -> Path:
-    return Path(data_dir) / "models" / MT_KIND / MT_PAIR
+def _pair_name(pair: str | None) -> str:
+    key = str(pair or MT_PAIR)
+    if key not in MT_PAIRS:
+        raise ValueError(f"unsupported translation pair: {pair}")
+    return key
 
 
-def marian_dir(data_dir: Path) -> Path:
-    return mt_root(data_dir) / "marian"
+def mt_root(data_dir: Path, pair: str | None = None) -> Path:
+    return Path(data_dir) / "models" / MT_KIND / _pair_name(pair)
 
 
-def ct2_dir(data_dir: Path) -> Path:
-    return mt_root(data_dir) / "ct2"
+def marian_dir(data_dir: Path, pair: str | None = None) -> Path:
+    return mt_root(data_dir, pair) / "marian"
 
 
-def source_spm_path(data_dir: Path) -> Path:
-    return marian_dir(data_dir) / "source.spm"
+def ct2_dir(data_dir: Path, pair: str | None = None) -> Path:
+    return mt_root(data_dir, pair) / "ct2"
 
 
-def target_spm_path(data_dir: Path) -> Path:
-    return marian_dir(data_dir) / "target.spm"
+def source_spm_path(data_dir: Path, pair: str | None = None) -> Path:
+    return marian_dir(data_dir, pair) / "source.spm"
 
 
-def model_ready(data_dir: Path | None) -> bool:
+def target_spm_path(data_dir: Path, pair: str | None = None) -> Path:
+    return marian_dir(data_dir, pair) / "target.spm"
+
+
+def model_ready(data_dir: Path | None, pair: str | None = None) -> bool:
     if data_dir is None:
         return False
     root = Path(data_dir)
-    model = ct2_dir(root)
+    model = ct2_dir(root, pair)
     return (
         model.is_dir()
         and (model / "model.bin").is_file()
-        and source_spm_path(root).is_file()
-        and target_spm_path(root).is_file()
+        and source_spm_path(root, pair).is_file()
+        and target_spm_path(root, pair).is_file()
     )
 
 
-def model_status(data_dir: Path | None) -> dict:
-    """Disk status for the EN→RU package. No network."""
+def model_status(data_dir: Path | None, pair: str | None = None) -> dict:
+    """Disk status for one OPUS-MT pair. No network."""
 
+    key = _pair_name(pair)
     if data_dir is None:
-        return {"ready": False, "phase": "missing", "message": "Каталог данных не задан"}
+        return {"ready": False, "phase": "missing", "message": "Каталог данных не задан", "pair": key}
     root = Path(data_dir)
-    if model_ready(root):
-        return {"ready": True, "phase": "ready", "message": "Локальный переводчик готов"}
-    zip_path = mt_root(root) / "opus-en-ru.zip"
+    if model_ready(root, key):
+        return {"ready": True, "phase": "ready", "message": "Локальный переводчик готов", "pair": key}
+    zip_name = str(MT_PAIRS[key]["zip"])
+    zip_path = mt_root(root, key) / zip_name
     if zip_path.is_file():
-        return {"ready": False, "phase": "packed", "message": "Архив скачан, ждёт конвертацию"}
-    if marian_dir(root).is_dir():
-        return {"ready": False, "phase": "marian", "message": "Модель распакована, ждёт конвертацию"}
+        return {"ready": False, "phase": "packed", "message": "Архив скачан, ждёт конвертацию", "pair": key}
+    if marian_dir(root, key).is_dir():
+        return {
+            "ready": False,
+            "phase": "marian",
+            "message": "Модель распакована, ждёт конвертацию",
+            "pair": key,
+        }
     return {
         "ready": False,
         "phase": "missing",
         "message": "Нужна однократная загрузка локальной модели перевода (~300 МБ)",
+        "pair": key,
     }
 
 
@@ -199,32 +229,35 @@ def _run_ct2_converter(marian: Path, output: Path) -> None:
 def download_and_prepare(
     data_dir: Path,
     *,
-    url: str = OPUS_EN_RU_URL,
+    pair: str | None = None,
+    url: str = "",
     on_progress: Callable[[dict], None] | None = None,
     cancel: threading.Event | None = None,
     timeout: float = 60.0,
 ) -> Path:
-    """Download OPUS-MT en-ru once, convert to CT2, return the CT2 directory."""
+    """Download one OPUS-MT pair once, convert to CT2, return the CT2 directory."""
 
+    key = _pair_name(pair)
+    spec = MT_PAIRS[key]
     root = Path(data_dir)
-    if model_ready(root):
-        return ct2_dir(root)
+    if model_ready(root, key):
+        return ct2_dir(root, key)
 
-    bundle = mt_root(root)
+    bundle = mt_root(root, key)
     bundle.mkdir(parents=True, exist_ok=True)
-    zip_path = bundle / "opus-en-ru.zip"
+    zip_path = bundle / str(spec["zip"])
     extract_tmp = bundle / "_extract"
-    marian = marian_dir(root)
-    output = ct2_dir(root)
+    marian = marian_dir(root, key)
+    output = ct2_dir(root, key)
 
     if not zip_path.is_file() or zip_path.stat().st_size < 1_000_000:
         _download_file(
-            url,
+            url or str(spec["url"]),
             zip_path,
             on_progress=on_progress,
             cancel=cancel,
             timeout=timeout,
-            expected=OPUS_EN_RU_SIZE_BYTES,
+            expected=int(spec["bytes"]),
         )
 
     if cancel is not None and cancel.is_set():
@@ -249,7 +282,7 @@ def download_and_prepare(
         on_progress({"phase": "convert", "ratio": 0.0, "message": "Конвертируем модель под локальный движок"})
 
     _run_ct2_converter(marian, output)
-    if not model_ready(root):
+    if not model_ready(root, key):
         raise RuntimeError("после конвертации модель перевода не готова")
     if on_progress is not None:
         on_progress({"phase": "ready", "ratio": 1.0, "message": "Локальный переводчик готов"})
@@ -308,8 +341,31 @@ def _download_file(
     part.replace(target)
 
 
+def _mt_chunks(text: str, limit: int = 480) -> list[str]:
+    """Split a long line so the decoder is not cut off at its token cap."""
+
+    cleaned = " ".join(str(text or "").split())
+    if len(cleaned) <= limit:
+        return [cleaned] if cleaned else []
+    parts: list[str] = []
+    rest = cleaned
+    while rest:
+        if len(rest) <= limit:
+            parts.append(rest)
+            break
+        window = rest[:limit]
+        cut = max(window.rfind(". "), window.rfind("! "), window.rfind("? "), window.rfind("; "))
+        if cut < limit // 3:
+            cut = window.rfind(" ")
+        if cut < limit // 3:
+            cut = limit
+        parts.append(rest[:cut].strip())
+        rest = rest[cut:].strip()
+    return [part for part in parts if part]
+
+
 class Translator:
-    """Cached local EN→RU translator. Injectable ``translate_fn`` for tests."""
+    """Cached local EN↔RU translator. Injectable ``translate_fn`` for tests."""
 
     def __init__(
         self,
@@ -324,9 +380,7 @@ class Translator:
         self._fetch = fetch
         self._cache: dict[tuple[str, str, str], str] = {}
         self._lock = threading.Lock()
-        self._ct2 = None
-        self._source_spm = None
-        self._target_spm = None
+        self._engines: dict[str, tuple] = {}
         self.last_error = ""
 
     @property
@@ -337,15 +391,15 @@ class Translator:
         self._data_dir = Path(data_dir) if data_dir is not None else None
         self.release()
 
-    def ready(self) -> bool:
+    def ready(self, pair: str | None = None) -> bool:
         if self._translate_fn is not None or self._fetch is not None:
             return True
-        return model_ready(self._data_dir)
+        return model_ready(self._data_dir, pair)
 
-    def status(self) -> dict:
+    def status(self, pair: str | None = None) -> dict:
         if self._translate_fn is not None or self._fetch is not None:
-            return {"ready": True, "phase": "ready", "message": "Тестовый переводчик"}
-        return model_status(self._data_dir)
+            return {"ready": True, "phase": "ready", "message": "Тестовый переводчик", "pair": pair or MT_PAIR}
+        return model_status(self._data_dir, pair)
 
     def clear(self) -> None:
         with self._lock:
@@ -355,16 +409,15 @@ class Translator:
     def release(self) -> None:
         with self._lock:
             self._cache.clear()
-            self._ct2 = None
-            self._source_spm = None
-            self._target_spm = None
+            self._engines.clear()
 
-    def ensure(self, on_progress=None, cancel: threading.Event | None = None) -> None:
-        if self.ready():
+    def ensure(self, on_progress=None, cancel: threading.Event | None = None, pair: str | None = None) -> None:
+        key = _pair_name(pair)
+        if self.ready(key):
             return
         if self._data_dir is None:
             raise RuntimeError("не задан каталог для модели перевода")
-        download_and_prepare(self._data_dir, on_progress=on_progress, cancel=cancel)
+        download_and_prepare(self._data_dir, pair=key, on_progress=on_progress, cancel=cancel)
         self.release()
 
     def translate(self, text: str, source: str, target: str) -> str:
@@ -375,9 +428,13 @@ class Translator:
         dst = str(target or "").strip().lower()
         if not src or not dst or src == dst:
             return cleaned
-        if (src, dst) != ("en", "ru"):
-            self.last_error = "поддерживается только перевод EN→RU"
+        pair = f"{src}-{dst}"
+        if pair not in MT_PAIRS:
+            self.last_error = "поддерживается перевод EN→RU и RU→EN"
             return cleaned
+        chunks = _mt_chunks(cleaned)
+        if len(chunks) > 1:
+            return " ".join(self.translate(part, src, dst) for part in chunks)
         key = (cleaned.casefold(), src, dst)
         with self._lock:
             hit = self._cache.get(key)
@@ -406,41 +463,39 @@ class Translator:
             if not isinstance(data, dict):
                 raise RuntimeError("переводчик вернул неожиданный ответ")
             return str(data.get("translatedText") or "").strip()
-        return self._translate_local(text)
+        return self._translate_local(text, f"{source}-{target}")
 
-    def _load_engine(self) -> None:
-        if self._ct2 is not None:
-            return
-        if self._data_dir is None or not model_ready(self._data_dir):
+    def _load_engine(self, pair: str) -> tuple:
+        cached = self._engines.get(pair)
+        if cached is not None:
+            return cached
+        if self._data_dir is None or not model_ready(self._data_dir, pair):
             raise RuntimeError("локальная модель перевода ещё не установлена")
         import ctranslate2
         import sentencepiece as spm
 
         source = spm.SentencePieceProcessor()
         target = spm.SentencePieceProcessor()
-        if not source.Load(str(source_spm_path(self._data_dir))):
+        if not source.Load(str(source_spm_path(self._data_dir, pair))):
             raise RuntimeError("не удалось открыть source.spm")
-        if not target.Load(str(target_spm_path(self._data_dir))):
+        if not target.Load(str(target_spm_path(self._data_dir, pair))):
             raise RuntimeError("не удалось открыть target.spm")
-        self._source_spm = source
-        self._target_spm = target
-        self._ct2 = ctranslate2.Translator(
-            str(ct2_dir(self._data_dir)),
+        engine = ctranslate2.Translator(
+            str(ct2_dir(self._data_dir, pair)),
             device="cpu",
             compute_type="int8",
             inter_threads=1,
             intra_threads=0,
         )
+        loaded = (source, target, engine)
+        self._engines[pair] = loaded
+        return loaded
 
-    def _translate_local(self, text: str) -> str:
+    def _translate_local(self, text: str, pair: str) -> str:
         with self._lock:
-            self._load_engine()
-            source = self._source_spm
-            target = self._target_spm
-            engine = self._ct2
-        assert source is not None and target is not None and engine is not None
+            source, target, engine = self._load_engine(pair)
         tokens = source.encode(text, out_type=str)
-        results = engine.translate_batch([tokens], beam_size=1, max_decoding_length=256)
+        results = engine.translate_batch([tokens], beam_size=1, max_decoding_length=512)
         hypothesis = results[0].hypotheses[0] if results and results[0].hypotheses else []
         return str(target.decode(hypothesis) or "").strip()
 

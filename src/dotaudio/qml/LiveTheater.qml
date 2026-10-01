@@ -93,50 +93,6 @@ Rectangle {
                 HoverHandler { id: latencyHover }
             }
 
-            PillButton {
-                compact: true
-                text: bridge.liveSourceLabel
-                enabled: !bridge.recording && !bridge.busy
-                onClicked: bridge.cycleLiveSource()
-                ToolTip.visible: hovered
-                ToolTip.text: "Микрофон, звук компьютера или оба сразу"
-            }
-
-            PillButton {
-                compact: true
-                text: bridge.liveSensitivityLabel
-                enabled: !bridge.recording && !bridge.busy
-                onClicked: bridge.toggleLiveSensitivity()
-                ToolTip.visible: hovered
-                ToolTip.text: "«Речь» показывает только речь, «Всё» - любой звук, включая песни"
-            }
-
-            PillButton {
-                compact: true
-                text: bridge.speechModeLabel
-                enabled: !bridge.recording && !bridge.busy
-                onClicked: bridge.cycleSpeechMode()
-                ToolTip.visible: hovered
-                ToolTip.text: bridge.speechModeHint
-            }
-
-            IconButton {
-                iconName: "overlay"
-                ink: root.overlayOn ? Theme.text : Theme.muted
-                onClicked: bridge.setSetting("caption_overlay", !root.overlayOn)
-                ToolTip.visible: hovered
-                ToolTip.text: root.overlayOn ? "Скрыть субтитры зала" : "Показать субтитры зала"
-            }
-
-            IconButton {
-                id: moreButton
-                iconName: "more"
-                ink: extras.opened ? Theme.text : Theme.muted
-                onClicked: extras.opened ? extras.close() : extras.open()
-                ToolTip.visible: hovered && !extras.opened
-                ToolTip.text: "Остальные действия"
-            }
-
             // Ребро-захват: тянуть маленькое поле - перемещать окно.
             Item {
                 Layout.preferredWidth: 16
@@ -200,6 +156,55 @@ Rectangle {
                 onClicked: root.requestIsland()
                 ToolTip.visible: hovered
                 ToolTip.text: "Свернуть в остров"
+            }
+        }
+
+        Flow {
+            Layout.fillWidth: true
+            spacing: Theme.gapSm
+
+            PillButton {
+                compact: true
+                text: bridge.liveSourceLabel
+                enabled: !bridge.recording && !bridge.busy
+                onClicked: bridge.cycleLiveSource()
+                ToolTip.visible: hovered
+                ToolTip.text: "Микрофон, звук компьютера или оба сразу"
+            }
+
+            PillButton {
+                compact: true
+                text: bridge.liveSensitivityLabel
+                enabled: !bridge.recording && !bridge.busy
+                onClicked: bridge.toggleLiveSensitivity()
+                ToolTip.visible: hovered
+                ToolTip.text: "«Речь» показывает только речь, «Всё» - любой звук, включая песни"
+            }
+
+            PillButton {
+                compact: true
+                text: bridge.speechModeLabel
+                enabled: !bridge.recording && !bridge.busy
+                onClicked: bridge.cycleSpeechMode()
+                ToolTip.visible: hovered
+                ToolTip.text: bridge.speechModeHint
+            }
+
+            IconButton {
+                iconName: "overlay"
+                ink: root.overlayOn ? Theme.text : Theme.muted
+                onClicked: bridge.setSetting("caption_overlay", !root.overlayOn)
+                ToolTip.visible: hovered
+                ToolTip.text: root.overlayOn ? "Скрыть субтитры зала" : "Показать субтитры зала"
+            }
+
+            IconButton {
+                id: moreButton
+                iconName: "more"
+                ink: extras.opened ? Theme.text : Theme.muted
+                onClicked: extras.opened ? extras.close() : extras.open()
+                ToolTip.visible: hovered && !extras.opened
+                ToolTip.text: "Остальные действия"
             }
         }
 
@@ -321,7 +326,7 @@ Rectangle {
                 Layout.fillWidth: true
                 compact: true
                 text: "Скопировать расшифровку"
-                enabled: bridge.text.length > 0
+                enabled: bridge.hasText
                 onClicked: { bridge.copyText(); extras.close() }
             }
 
